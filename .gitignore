@@ -1,0 +1,10 @@
+# Real secrets. Never commit this file -- it holds the WiFi password and the
+# OTA password. Copy credentials.h.example to credentials.h and fill it in.
+credentials.h
+
+# Arduino build output
+build/
+*.bin
+*.elf
+*.map
+*.hex

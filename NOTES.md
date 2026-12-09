@@ -1,0 +1,360 @@
+# What was wrong, and what changed
+
+Measured against the running board at `192.0.2.10` on 2026-12-08:
+
+```
+LI=0 mode=4 stratum=1 refid='LOCL' rtt=162ms offset=-3.739s
+LI=0 mode=4 stratum=1 refid='LOCL' rtt= 99ms offset=-4.058s
+LI=0 mode=4 stratum=1 refid='LOCL' rtt=213ms offset=-5.315s
+LI=0 mode=4 stratum=1 refid='LOCL' rtt=192ms offset=-5.519s
+```
+
+It advertises itself as a synchronised stratum-1 server while being 4–5 s wrong
+and drifting a further ~0.3 s per second. Only UDP/123 is open; ports 3232, 80,
+8266 and the rest are closed, so there was no OTA path of any kind.
+
+## Root causes
+
+**1. Board config cycled on every boot (the big one).**
+`selectBoardConfig()` read a counter from EEPROM and advanced it each boot:
+
+```cpp
+int lastTested = EEPROM.read(0);
+int currentBoard = (lastTested + 1) % numBoards;
+```
+
+Three profiles, so each reboot came up as a *different* board — wrong PHY
+address, wrong clock mode, wrong power pin, wrong GPS and PPS pins. Two boots
+out of three the hardware config did not match the actual board. That alone
+explains a server that "sometimes just isn't there".
+Now: one explicit `#define BOARD_INDEX`, no EEPROM, no cycling.
+
+**2. Static IP was never applied to Ethernet.**
+`local_IP` was only passed to `WiFi.config()`. The Ethernet path relied on DHCP,
+so the address was whatever the lease gave — or nothing, after which it fell
+back to WiFi. Now `ETH.config()` is called too.
+
+**3. Blocking spin on PPS, on the same core as the NTP responder.**
+
+```cpp
+if (PPSavailable) { while (!PPSsignal) {} PPSsignal = false; }
+```
+
+No timeout, no yield. If PPS stopped (lost fix, unplugged antenna) this never
+returned. Both `gpsTask` and `ntpTask` were pinned to core 0, so a stalled GPS
+task took NTP serving down with it. Now the ISR only latches `micros()`, nothing
+ever spins, GPS stays on core 0 and NTP moves to core 1.
+
+**4. GPS UART buffer overflowed constantly — this is the 4-second error.**
+NMEA at 9600 baud is ~960 bytes/s into a 256-byte default RX buffer. While the
+GPS task sat in the PPS spin the buffer overran, so `gps.time` reflected a
+sentence from seconds earlier. `settimeofday()` then wrote that stale value, over
+and over, dragging the clock progressively backwards — exactly the growing
+negative offset measured above. Now: `setRxBufferSize(2048)`, the UART is drained
+every 2 ms, and a reading is only used if it demonstrably predates the PPS edge
+it is being keyed to.
+
+**5. It lied about being synchronised.**
+`responseBuffer[0] = 0x24` (LI=0) and `stratum = 1` were hardcoded, regardless of
+whether GPS had ever produced a fix. Clients therefore trusted a badly wrong
+clock instead of ignoring it. chrony and ntpd mark a server like this a
+falseticker and drop it — which is very likely what "not available" looked like
+from the client side. Now LI=3 / stratum=16 / refid `INIT` whenever GPS has been
+quiet for more than 60 s, and `GPS` / stratum 1 when genuinely locked.
+
+**6. `+1` second added unconditionally.**
+`mktime(&timeinfo) + 1` is correct only when the result is keyed to the following
+PPS edge. With no PPS the clock simply ran a second fast. Now the `+1` applies
+only on the PPS path.
+
+**7. `mktime()` depends on `TZ`.**
+Unset on ESP32 it happens to mean UTC, but it is a silent whole-hour bug waiting
+to happen. Replaced with an explicit civil-date-to-epoch conversion.
+
+**8. WiFi modem sleep left on.**
+LAN round-trips to this board were 65–210 ms instead of under 5 ms, and UDP
+requests were being dropped outright. `WiFi.setSleep(false)` fixes both.
+
+**9. No recovery from anything.**
+`loop()` was empty. One link drop or WiFi hiccup and the board was gone until
+power-cycled. The UDP socket was bound once at boot and never rebound — an ESP32
+socket bound to a stale address stops receiving after a reconnect, leaving a
+board that pings but answers no NTP. Now `loop()` supervises the link once a
+second, rebinds UDP on any address change, retries WiFi, falls back from a dead
+Ethernet link, reboots after 5 minutes with no network, and reboots if either
+worker task stops making progress for 30 s.
+
+**10. 100 ms polling on the NTP socket.**
+`vTaskDelay(pdMS_TO_TICKS(100))` put up to 100 ms of error and jitter into every
+reply on its own, and the receive timestamp was taken at processing time rather
+than arrival. Now 1 ms, and the arrival time is captured first thing.
+
+Also removed: the unused `gpsMutex`, the EEPROM write on every boot (needless
+flash wear), and the level-sampling PPS probe that false-positives on a floating
+pin. Added: `ArduinoOTA` with a password, tasks quiesced during an OTA push.
+
+---
+
+# Live findings after flashing (2026-12-08)
+
+Flashed over USB on the serial port, then four further builds pushed over OTA with no
+cable. Board is a plain ESP32, WiFi only, `BOARD_INDEX 2`.
+
+## Confirmed fixed
+
+| | before | after |
+|---|---|---|
+| LAN ping | 65–210 ms | **2–5 ms** |
+| clock behaviour | sliding ~0.3 s/s backwards | **stable** |
+| refid | `LOCL` | `GPS` |
+| OTA | none | **working** |
+| board config per boot | rotated through 3 | pinned |
+
+## Correction to the earlier diagnosis
+
+I first attributed the whole error to the ESP32's 256-byte UART buffer
+overflowing. That was only half right. Enlarging the buffer and draining it
+every 2 ms stopped the error from *growing*, but a steady ~5 s offset remained.
+
+The measured cause, from the diagnostic build:
+
+```
+DIAG: gps=961 B/s (ceiling 960)  sentences: GPRMC GPVTG GPTXT GPGSV GPGGA
+DIAG: last=$GPRMC,191016.30,A,<lat>,N,<lon>,E,1.796,,081226,,,A*75
+```
+
+- `961 B/s` against a 960 B/s ceiling: the 9600-baud link is **100% saturated**.
+- `191016.30` — the `.30` fractional second shows the module is emitting at
+  ~5 Hz, not 1 Hz, with five sentence types enabled.
+- Corrupted sentence tags appeared in the stream (`$hj?`, `K?4`, `6/K`),
+  i.e. bytes being dropped mid-sentence.
+
+So the module's own output queue is permanently backed up and its sentences
+arrive several seconds stale. No amount of work on the ESP32 side can fix that;
+the data is already old when it arrives.
+
+Also worth noting: a measurement taken against this PC's clock is only as good
+as that clock, so it was checked against two external references before being
+trusted — `pool.ntp.org` and `time.google.com` both agreed with the PC to
+within 1 ms, confirming the ESP32 really is the one that is wrong.
+
+## Attempted software fix that did not work
+
+`configureGps()` sends, at every boot, volatile (RAM-only) commands to drop the
+module to 1 Hz with only RMC and GGA enabled — in both u-blox UBX and MTK PMTK
+dialects, so whichever chip it is should respond.
+
+It had **no effect**: output stayed at 961 B/s with GSV, VTG and TXT still
+present. The most likely explanation is that **ESP32 GPIO4 (TX) is not wired to
+the GPS module's RX pin**, so the module cannot be configured from here at all.
+The code is left in place because it will start working the moment that wire
+exists.
+
+## PPS appears not to be wired
+
+A boot-time scan of 15 candidate GPIOs found pulses on GPIO14 only:
+
+```
+DIAG:   GPIO14 edges=28      (others all 0)
+```
+
+But that was with all 15 pins floating and interrupts attached. Once GPIO14 was
+used on its own, it saw **fewer than 2 edges in 70 seconds**. That reads as
+crosstalk from the adjacent, continuously busy RX line on GPIO15 rather than a
+real signal. `ppsLive()` correctly reports no PPS.
+
+Edges are now also qualified by interval (900–1100 ms) before being accepted as
+a UTC second boundary, so neither a bouncing line nor a 5 Hz pulse can be
+mistaken for one.
+
+## What the server now claims about itself
+
+Since it cannot currently do better than NMEA timing on a saturated link, it no
+longer advertises itself as a primary reference:
+
+```
+LI=0 stratum=2 prec=-6 rootdisp=6.050s refid='GPS' offset=-5.289s
+```
+
+Stratum 2 instead of 1, and a root dispersion of ~6 s that genuinely brackets
+the ~5 s error. A client weighing servers properly will now discount this one
+rather than being told to trust it. Stratum 1 with microsecond precision is
+claimed only on a qualified PPS lock.
+
+## Open hardware items
+
+1. **ESP32 GPIO4 → GPS module RX.** Enables `configureGps()`; should drop the
+   link from 961 B/s to ~150 B/s and collapse the lag to tens of ms.
+2. **GPS PPS pin → a free ESP32 GPIO** (GPIO14 is already in the board table).
+   This is what buys microsecond accuracy and a legitimate stratum 1.
+3. **Or** reconfigure the module once from a PC (u-center for u-blox) and save
+   to its NVM: 1 Hz, RMC+GGA only, or 115200 baud. Then no RX wire is needed —
+   set `GPSBaud` in the sketch to match if the rate changes.
+
+---
+
+# Resolution (2026-12-09)
+
+The GPS is a **u-blox NEO-6M** on a round Pixhawk-style carrier, 6-pin JST-SH
+1.0 mm: `GND, TX, RX, VCC, SDA, SCL`. The RX wire had come loose — which is
+why the UBX configuration appeared to be ignored the day before. It was never
+a protocol mismatch; the commands simply had nowhere to go.
+
+With GPIO4 reconnected to the module's RX, everything downstream worked.
+
+## Error, step by step
+
+| state | offset | what changed |
+|---|---|---|
+| original sketch | −5.2 s, drifting | — |
+| buffer + task fixes | −5.2 s, stable | stopped it getting worse |
+| RX wire reconnected | **−0.395 s** | 1 Hz, RMC+GGA+GSV; link 961 → 230 B/s |
+| GPS link at 115200 | **−0.101 s** | removed NMEA transmission time |
+
+Verified throughout against `time.google.com` and `pool.ntp.org`, both of
+which agreed with the measuring PC to ~1 ms.
+
+## A bug of mine, found on the way
+
+TinyGPSPlus's `isValid()` means "this field parsed with a good checksum", not
+"the receiver has a fix". With no fix the NEO-6M still emits a default date,
+and the code took it at face value:
+
+```
+ip=192.0.2.10 link=up pps=no sats=0 synced=yes epoch=943920001
+```
+
+943920001 is 29 November 1999, and it was being re-stamped there every second.
+`gpsTimeTrustworthy()` now requires a real position fix, a current one, and a
+year in 2025..2099. With no fix the server reports LI=3 / stratum 16 / `INIT`,
+which tells every client to ignore it — the correct failure mode.
+
+## Why 101 ms remains
+
+Transmission time is gone at 115200. What is left is the module's own delay
+between the navigation instant and emitting the sentence. It is remarkably
+steady (±1 ms), and `NMEA_LATENCY_MS` exists to cancel it — the same idea as
+ntpd's `fudge time2` for an NMEA refclock. It ships as 0 on purpose: a wrong
+constant there is a silent error, and PPS removes the need for it.
+
+## Remote diagnosis without a cable
+
+The box is headless, so it answers a UDP packet on port 12345 with a status
+dump:
+
+```
+ip=192.0.2.10 up=91s synced=yes pps=no sats=11 gps=545B/s baud=115200
+fix_age=645ms loc_valid=yes year=2026
+last=$GPGSV,4,4,13,24,69,280,35*4E
+```
+
+GSV is left enabled permanently (~250 B/s of the 11520 now available) so
+satellite health is visible at any time.
+
+## Still open
+
+**PPS is not wired.** GPIO27 is configured and waiting. One wire from the
+module's TIMEPULSE output — most easily tapped at LED2 — takes this from
+~100 ms to microseconds and earns a legitimate stratum 1. Until then the
+server honestly advertises stratum 2 with 50 ms root dispersion.
+
+---
+
+# Final: PPS wired, stratum 1 (2026-12-09)
+
+PPS soldered from the NEO-6M's pin 3 (TIMEPULSE) to GPIO27.
+
+```
+ip=192.0.2.10 synced=yes pps=yes sats=8 gps=542B/s baud=115200
+fix_age=171ms loc_valid=yes year=2026
+gga =$GPGGA,110752.00,<lat>,N,<lon>,E,1,08,1.05,8.5,M,45.8,M,,*59
+```
+
+Measured against two external references at the same moment:
+
+```
+192.0.2.10     stratum=1 prec=-20 refid=GPS  offset=-0.001s
+time.google.com  stratum=1 prec=-20 refid=GOOG offset=+0.000s
+pool.ntp.org  stratum=1 prec=-25 refid=GPS  offset=+0.000s
+```
+
+## The whole arc
+
+| state | offset |
+|---|---|
+| original sketch | −5.2 s, drifting, falsely stratum 1 |
+| availability + honesty fixes | −5.2 s, stable, honestly stratum 2 |
+| GPS RX wire reconnected | −0.395 s |
+| GPS link moved to 115200 | −0.101 s |
+| **PPS wired to GPIO27** | **≈ −0.001 s, genuine stratum 1** |
+
+The residual is at the floor of the measurement method: WiFi round-trips of
+11–24 ms make the midpoint estimate good to only a few ms. The real accuracy
+is better than this can resolve.
+
+`NMEA_LATENCY_MS` is now moot — the PPS path never uses it, and it stays 0.
+
+## One more correction, made at the last step
+
+`gpsTimeTrustworthy()` originally demanded a position fix. That was wrong for
+a *time* server: a receiver holds good time on fewer satellites than it needs
+to solve for position, and the box sat refusing to serve for nine minutes
+while PPS ticked away beside it. It now accepts either evidence of satellite
+lock — a current position fix, **or** a live qualified 1PPS — and adds 1 ms of
+root dispersion when timing without a position fix, since the propagation
+correction is then based on an estimated location.
+
+## Operating notes
+
+- The module's backup battery no longer holds state: `year=2000` at power-up
+  means every power cut is a cold start. Allow ~10 minutes to reacquire, more
+  indoors. Replacing the cell would make restarts much quicker.
+- Config is RAM-only, re-sent at every boot: 1 Hz, GGA+RMC+GSV, 115200 baud.
+  A power cycle returns the module to its factory 9600/5 Hz state and the
+  firmware reconfigures it. Nothing was written to the module's EEPROM.
+- Status over UDP port 12345. OTA as `ntp-gps-esp32` at 192.0.2.10.
+
+---
+
+# Status page (2026-12-09)
+
+`http://192.0.2.10/` serves a live dashboard; `/api` returns the same data as
+JSON. The page is in `webpage.h`, stored in flash and served from PROGMEM.
+It is entirely self-contained — no CDN, no web fonts, no outbound requests —
+because the box has to be able to explain itself on a network with no route to
+the internet.
+
+Shown: UTC clock ticking to milliseconds, local time in the viewer's own zone,
+sync / stratum / 1PPS / fix indicators, satellites used and in view, HDOP, fix
+age, GPS baud and throughput, stratum, root dispersion, NTP replies served,
+position and uptime. When the board stops answering, the page dims itself and
+says `unreachable` rather than showing stale numbers as if they were current.
+
+## Keeping it clear of the clock
+
+The web server is the lowest-priority task in the system, pinned to core 0:
+
+| task | core | priority |
+|---|---|---|
+| NTP responder | 1 | 3 |
+| GPS parser | 0 | 2 |
+| Arduino loop (supervision, OTA) | 1 | 1 |
+| Web UI | 0 | 1 |
+
+Measured with three threads hammering both endpoints continuously:
+
+```
+idle          : n=10  mean=-0.0042s  spread=6.6ms
+under web load: n=10  mean=-0.0038s  spread=4.8ms
+134 web requests served during the test
+```
+
+No measurable effect on NTP timing. The spread in both cases is measurement
+noise from WiFi round-trips, not clock error.
+
+`currentStratum()` and `rootDispersion()` were factored out of the NTP path so
+the page and the wire protocol cannot drift apart and report different
+confidence in the same clock.
+
+Flash after adding all of this: 80% of 1310720 bytes, so OTA still has room for
+the second app partition.
