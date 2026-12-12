@@ -135,7 +135,10 @@ function poll(){
   if(++miss>2){document.body.classList.add("stale");set("conn","unreachable")}
  });
 }
-requestAnimationFrame(tick);poll();setInterval(poll,1000);
+// The clock is interpolated locally, so this only needs to resync telemetry.
+// Over TLS each new connection costs a handshake, so poll gently and let the
+// browser reuse the session via keep-alive.
+requestAnimationFrame(tick);poll();setInterval(poll,2000);
 </script></body></html>)HTML";
 
 // Shared look for the login and configuration pages.

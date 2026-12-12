@@ -2,6 +2,13 @@
 # OTA password. Copy credentials.h.example to credentials.h and fill it in.
 credentials.h
 
+# Holds the TLS private key. Generate your own with: python make_cert.py
+cert.h
+_cert.pem
+_key.pem
+# The public cert is not secret, but it names this site's address.
+*.crt
+
 # Arduino build output
 build/
 *.bin

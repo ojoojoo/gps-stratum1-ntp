@@ -7,13 +7,17 @@
 #include <WiFi.h>
 #include <WiFiUdp.h>
 #include <ArduinoOTA.h>
+#include <ESPmDNS.h>
 #include <TinyGPSPlus.h>
+#include <esp_http_server.h>
+#include <esp_https_server.h>
 #include <sys/time.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include "credentials.h"   // first-boot defaults only; runtime config is in NVS
 #include "config.h"        // Settings, NVS load/save, password hashing, sessions
-#include "webpage.h"       // defines: WEB_PAGE (status page, served from flash)
+#include "webpage.h"       // WEB_PAGE, LOGIN_PAGE, CONFIG_PAGE, served from flash
+#include "cert.h"          // SERVER_CERT_PEM / SERVER_KEY_PEM; see make_cert.py
 
 // Hold this for 5 s while running to clear the admin password. It is the BOOT
 // button present on most ESP32 dev boards, read after startup, so it does not
@@ -120,7 +124,13 @@ static TinyGPSPlus gps;
 static HardwareSerial gpsSerial(1);
 static WiFiUDP udp;
 static WiFiUDP statusUdp;
-static WiFiServer web(80);
+static httpd_handle_t httpsSrv = NULL;   // 443, the UI
+// Port 80 only ever answers with a redirect, so it uses a plain listener
+// rather than a second httpd instance: two of those will not both start on
+// this chip -- whichever came up second failed with ESP_FAIL.
+static WiFiServer redirectSrv(80);
+static bool redirectUp = false;
+static char webErr[80] = "";             // why a listener failed, if it did
 static volatile uint32_t ntpServed = 0;
 
 static volatile uint32_t ppsMicros = 0;      // micros() at last PPS edge
@@ -161,7 +171,7 @@ static bool rescueActive = false;
 
 static TaskHandle_t gpsTaskHandle = NULL;
 static TaskHandle_t ntpTaskHandle = NULL;
-static TaskHandle_t webTaskHandle = NULL;
+
 
 // ---------------------------------------------------------------------------
 // UTC conversion without mktime()/TZ. The old sketch used mktime(), whose
@@ -328,16 +338,20 @@ static void maintainUdp() {
     if (udpStarted) {
       udp.stop();
       statusUdp.stop();
-      web.end();
     }
     udpStarted = udp.begin(NTP_PORT) == 1;
     statusUdp.begin(STATUS_PORT);
-    web.begin();
-    web.setNoDelay(true);
     boundIP = ip;
     DEBUG_PRINT("UDP bound on ");
     DEBUG_PRINT(ip);
     DEBUG_PRINTLN(udpStarted ? " ok" : " FAILED");
+    // Advertise the name so https://<host>.local keeps a valid certificate
+    // even if the address later changes.
+    MDNS.end();
+    if (MDNS.begin(settings.host)) {
+      MDNS.addService("https", "tcp", 443);
+      MDNS.addService("ntp", "udp", 123);
+    }
   }
 }
 
@@ -357,7 +371,9 @@ static void initOTA() {
     detachInterrupt(digitalPinToInterrupt(cfg.ppsPin));
     if (gpsTaskHandle) vTaskSuspend(gpsTaskHandle);
     if (ntpTaskHandle) vTaskSuspend(ntpTaskHandle);
-    if (webTaskHandle) vTaskSuspend(webTaskHandle);
+    // Shut the TLS server down rather than suspending it: an OTA image needs
+    // the heap far more than a web page does mid-update.
+    stopWebServers();
     if (udpStarted) {
       udp.stop();
       udpStarted = false;
@@ -370,7 +386,7 @@ static void initOTA() {
     otaInProgress = false;
     if (gpsTaskHandle) vTaskResume(gpsTaskHandle);
     if (ntpTaskHandle) vTaskResume(ntpTaskHandle);
-    if (webTaskHandle) vTaskResume(webTaskHandle);
+    startWebServers();
   });
   ArduinoOTA.onProgress([](unsigned int p, unsigned int t) {
     if (t && (p % (t / 10 ? t / 10 : 1)) < 1024) {
@@ -773,6 +789,7 @@ static void handleStatusRequest() {
   int n = snprintf(buf, sizeof(buf),
                    "ip=%s up=%lus synced=%s pps=%s sats=%d gps=%luB/s baud=%lu epoch=%ld\n"
                    "fix_age=%lums loc_valid=%s year=%d\n"
+                   "web=%s:%s %s\n"
                    "gga =%s\n"
                    "gsv =%s\n"
                    "last=%s\n",
@@ -787,6 +804,7 @@ static void handleStatusRequest() {
                    (unsigned long)gps.location.age(),
                    gps.location.isValid() ? "yes" : "no",
                    gps.date.isValid() ? gps.date.year() : 0,
+                   redirectUp ? "http80" : "-", httpsSrv ? "https443" : "-", webErr,
                    lastGga, lastGsv, lastSentence);
   if (n < 0) return;
   if (n > (int)sizeof(buf) - 1) n = sizeof(buf) - 1;
@@ -813,19 +831,19 @@ static int satsInView() {
   return (commas == 3 && *p >= '0' && *p <= '9') ? atoi(p) : 0;
 }
 
-static void sendJson(WiFiClient &c) {
+static int buildStatusJson(char *body, size_t cap) {
   struct timeval tv;
   gettimeofday(&tv, NULL);
   const bool loc = gps.location.isValid();
 
-  char body[640];
   int n = snprintf(
-      body, sizeof(body),
+      body, cap,
       "{\"epoch\":%ld,\"ms\":%ld,\"synced\":%s,\"stratum\":%u,\"pps\":%s,"
       "\"loc\":%s,\"sats_used\":%d,\"sats_view\":%d,\"hdop\":%.2f,"
       "\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.1f,\"fix_age\":%lu,"
       "\"baud\":%lu,\"rate\":%lu,\"year\":%d,\"up\":%lu,\"served\":%lu,"
-      "\"disp\":%.4f,\"refid\":\"%s\",\"ip\":\"%s\",\"setup\":%s,\"ap\":%s}",
+      "\"disp\":%.4f,\"refid\":\"%s\",\"ip\":\"%s\",\"setup\":%s,\"ap\":%s,"
+      "\"heap\":%lu,\"heapmin\":%lu,\"tls\":%s}",
       (long)tv.tv_sec, (long)(tv.tv_usec / 1000),
       isSynced() ? "true" : "false", currentStratum(),
       ppsLive() ? "true" : "false", loc ? "true" : "false",
@@ -841,54 +859,13 @@ static void sendJson(WiFiClient &c) {
       rootDispersion(), isSynced() ? "GPS" : "INIT",
       currentIP().toString().c_str(),
       settings.passwordSet ? "false" : "true",
-      rescueActive ? "true" : "false");
-  if (n < 0) return;
-  if (n > (int)sizeof(body) - 1) n = sizeof(body) - 1;
-
-  c.printf("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-           "Cache-Control: no-store\r\nContent-Length: %d\r\n"
-           "Connection: close\r\n\r\n",
-           n);
-  c.write((const uint8_t *)body, n);
-}
-
-static bool readRequest(WiFiClient &c, Req &r) {
-  c.setTimeout(1500);
-  String line = c.readStringUntil('\n');
-  int s1 = line.indexOf(' ');
-  int s2 = line.indexOf(' ', s1 + 1);
-  if (s1 < 0 || s2 < 0) return false;
-  r.method = line.substring(0, s1);
-  r.path = line.substring(s1 + 1, s2);
-
-  uint32_t t0 = millis();
-  while (millis() - t0 < 1500) {
-    String h = c.readStringUntil('\n');
-    if (h.length() <= 1) break;            // blank line ends the headers
-    String lower = h;
-    lower.toLowerCase();
-    if (lower.startsWith("content-length:")) r.contentLength = h.substring(15).toInt();
-    else if (lower.startsWith("cookie:")) r.cookie = h.substring(7);
-  }
-
-  if (r.contentLength > 0 && r.contentLength < 1024) {
-    uint32_t t1 = millis();
-    r.body.reserve(r.contentLength);
-    while ((int)r.body.length() < r.contentLength && millis() - t1 < 1500) {
-      while (c.available() && (int)r.body.length() < r.contentLength) r.body += (char)c.read();
-      if ((int)r.body.length() < r.contentLength) vTaskDelay(pdMS_TO_TICKS(5));
-    }
-  }
-
-  int p = r.cookie.indexOf("sid=");
-  if (p >= 0) {
-    String tok = r.cookie.substring(p + 4);
-    int e = tok.indexOf(';');
-    if (e >= 0) tok = tok.substring(0, e);
-    tok.trim();
-    r.authed = validSession(tok.c_str());
-  }
-  return true;
+      rescueActive ? "true" : "false",
+      (unsigned long)ESP.getFreeHeap(),
+      (unsigned long)ESP.getMinFreeHeap(),
+      httpsSrv ? "true" : "false");
+  if (n < 0) n = 0;
+  if (n > (int)cap - 1) n = (int)cap - 1;
+  return n;
 }
 
 // Fields arrive application/x-www-form-urlencoded, which needs no JSON parser.
@@ -920,28 +897,147 @@ static String formField(const String &body, const char *name) {
   return String();
 }
 
-static void sendText(WiFiClient &c, int code, const char *status, const char *type,
-                     const String &body, const char *extraHeader = NULL) {
-  c.printf("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nCache-Control: no-store\r\n"
-           "Content-Length: %u\r\nConnection: close\r\n%s\r\n",
-           code, status, type, (unsigned)body.length(), extraHeader ? extraHeader : "");
-  c.print(body);
+// ---------------------------------------------------------------------------
+// Web UI over HTTPS.
+//
+// esp_https_server runs its own task. It is pinned to core 0 at the lowest
+// priority, so a TLS handshake -- the most CPU-hungry thing this box ever does
+// -- always loses to GPS parsing on core 0 and can never touch the NTP
+// responder, which lives on core 1 at a higher priority.
+//
+// max_open_sockets is deliberately small: each TLS session costs tens of
+// kilobytes of heap, and an NTP server that runs out of memory is worse than
+// one without a web page.
+// ---------------------------------------------------------------------------
+
+static esp_err_t sendStr(httpd_req_t *q, const char *status, const char *type,
+                         const char *body, int len = -1) {
+  httpd_resp_set_status(q, status);
+  httpd_resp_set_type(q, type);
+  httpd_resp_set_hdr(q, "Cache-Control", "no-store");
+  return httpd_resp_send(q, body, len < 0 ? HTTPD_RESP_USE_STRLEN : len);
 }
 
-static void sendPage(WiFiClient &c, const char *page) {
-  c.print(F("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-            "Cache-Control: no-store\r\nConnection: close\r\n\r\n"));
-  c.print((const __FlashStringHelper *)page);
+static bool authed(httpd_req_t *q) {
+  char cookie[200];
+  if (httpd_req_get_hdr_value_str(q, "Cookie", cookie, sizeof(cookie)) != ESP_OK) return false;
+  const char *p = strstr(cookie, "sid=");
+  if (!p) return false;
+  p += 4;
+  char tok[33] = {0};
+  for (int i = 0; i < 32 && p[i] && p[i] != ';' && p[i] != ' '; i++) tok[i] = p[i];
+  return validSession(tok);
 }
 
-static void sendRedirect(WiFiClient &c, const char *loc) {
-  c.printf("HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\n"
-           "Connection: close\r\n\r\n", loc);
+static bool readBody(httpd_req_t *q, String &out) {
+  size_t total = q->content_len;
+  if (total > 1024) return false;
+  char buf[1025];
+  size_t got = 0;
+  while (got < total) {
+    int r = httpd_req_recv(q, buf + got, total - got);
+    if (r <= 0) return false;
+    got += (size_t)r;
+  }
+  buf[got] = 0;
+  out = buf;
+  return true;
 }
 
-// Networks the board can see, newest scan reused for 20 s so that repeatedly
-// opening the page does not keep knocking the radio off its job.
-static void sendScan(WiFiClient &c) {
+static esp_err_t requireAuth(httpd_req_t *q) {
+  if (authed(q)) return ESP_OK;
+  if (strcmp(http_method_str((enum http_method)q->method), "GET") == 0) {
+    httpd_resp_set_status(q, "302 Found");
+    httpd_resp_set_hdr(q, "Location", "/login");
+    httpd_resp_send(q, NULL, 0);
+  } else {
+    sendStr(q, "401 Unauthorized", "text/plain", "Not logged in");
+  }
+  return ESP_FAIL;
+}
+
+// ---- handlers -------------------------------------------------------------
+
+static esp_err_t hRoot(httpd_req_t *q) {
+  httpd_resp_set_type(q, "text/html; charset=utf-8");
+  httpd_resp_set_hdr(q, "Cache-Control", "no-store");
+  return httpd_resp_send(q, WEB_PAGE, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t hLogin(httpd_req_t *q) {
+  httpd_resp_set_type(q, "text/html; charset=utf-8");
+  httpd_resp_set_hdr(q, "Cache-Control", "no-store");
+  return httpd_resp_send(q, LOGIN_PAGE, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t hConfigPage(httpd_req_t *q) {
+  if (requireAuth(q) != ESP_OK) return ESP_OK;
+  httpd_resp_set_type(q, "text/html; charset=utf-8");
+  httpd_resp_set_hdr(q, "Cache-Control", "no-store");
+  return httpd_resp_send(q, CONFIG_PAGE, HTTPD_RESP_USE_STRLEN);
+}
+
+static esp_err_t hApi(httpd_req_t *q) {
+  char body[700];
+  int n = buildStatusJson(body, sizeof(body));
+  return sendStr(q, "200 OK", "application/json", body, n);
+}
+
+static esp_err_t hApiLogin(httpd_req_t *q) {
+  String body;
+  if (!readBody(q, body)) return sendStr(q, "400 Bad Request", "text/plain", "bad body");
+  String u = formField(body, "user");
+  String p = formField(body, "pass");
+
+  // With no password set (fresh unit, or after a BOOT-button reset) the first
+  // post here defines it, rather than shipping a default everyone knows.
+  if (!settings.passwordSet) {
+    if (p.length() < 8)
+      return sendStr(q, "400 Bad Request", "text/plain",
+                     "Password must be at least 8 characters");
+    strlcpy(settings.user, u.length() ? u.c_str() : "admin", sizeof(settings.user));
+    setPassword(p.c_str());
+    saveSettings();
+  } else if (!(u == settings.user && checkPassword(p.c_str()))) {
+    vTaskDelay(pdMS_TO_TICKS(600));            // blunt the rate of guessing
+    return sendStr(q, "401 Unauthorized", "text/plain", "Wrong username or password");
+  }
+
+  char tok[33];
+  newSession(tok);
+  char ck[96];
+  snprintf(ck, sizeof(ck), "sid=%s; Path=/; HttpOnly; SameSite=Strict", tok);
+  httpd_resp_set_hdr(q, "Set-Cookie", ck);
+  return sendStr(q, "200 OK", "text/plain", "ok");
+}
+
+static esp_err_t hApiLogout(httpd_req_t *q) {
+  if (requireAuth(q) != ESP_OK) return ESP_OK;
+  dropAllSessions();
+  httpd_resp_set_hdr(q, "Set-Cookie", "sid=; Path=/; Max-Age=0");
+  return sendStr(q, "200 OK", "text/plain", "ok");
+}
+
+static esp_err_t hApiConfig(httpd_req_t *q) {
+  if (requireAuth(q) != ESP_OK) return ESP_OK;
+  char b[420];
+  snprintf(b, sizeof(b),
+           "{\"ssid\":\"%s\",\"dhcp\":%s,\"ip\":\"%s\",\"gw\":\"%s\",\"mask\":\"%s\","
+           "\"dns1\":\"%s\",\"dns2\":\"%s\",\"host\":\"%s\",\"user\":\"%s\"}",
+           settings.ssid, settings.dhcp ? "true" : "false",
+           IPAddress(settings.ip).toString().c_str(),
+           IPAddress(settings.gw).toString().c_str(),
+           IPAddress(settings.mask).toString().c_str(),
+           IPAddress(settings.dns1).toString().c_str(),
+           IPAddress(settings.dns2).toString().c_str(),
+           settings.host, settings.user);
+  return sendStr(q, "200 OK", "application/json", b);
+}
+
+// Scanning briefly takes the radio off the air, so the result is cached and
+// the NTP responder is never made to wait on it.
+static esp_err_t hApiScan(httpd_req_t *q) {
+  if (requireAuth(q) != ESP_OK) return ESP_OK;
   static uint32_t lastScan = 0;
   static String cached;
   if (cached.length() == 0 || millis() - lastScan > 20000) {
@@ -960,136 +1056,175 @@ static void sendScan(WiFiClient &c) {
     cached = j;
     lastScan = millis();
   }
-  sendText(c, 200, "OK", "application/json", cached);
+  return sendStr(q, "200 OK", "application/json", cached.c_str());
 }
 
-static void handleWebClient(WiFiClient &c) {
-  Req r;
-  if (!readRequest(c, r)) {
-    c.stop();
-    return;
+static esp_err_t hApiNet(httpd_req_t *q) {
+  if (requireAuth(q) != ESP_OK) return ESP_OK;
+  String body;
+  if (!readBody(q, body)) return sendStr(q, "400 Bad Request", "text/plain", "bad body");
+
+  Settings next = settings;
+  String s = formField(body, "ssid");
+  String p = formField(body, "pass");
+  String h = formField(body, "host");
+  if (s.length()) strlcpy(next.ssid, s.c_str(), sizeof(next.ssid));
+  if (p.length()) strlcpy(next.pass, p.c_str(), sizeof(next.pass));   // blank keeps current
+  if (h.length()) strlcpy(next.host, h.c_str(), sizeof(next.host));
+  next.dhcp = formField(body, "dhcp") == "1";
+  if (!next.dhcp) {
+    IPAddress a;
+    if (a.fromString(formField(body, "ip"))) next.ip = (uint32_t)a;
+    if (a.fromString(formField(body, "gw"))) next.gw = (uint32_t)a;
+    if (a.fromString(formField(body, "mask"))) next.mask = (uint32_t)a;
+    if (a.fromString(formField(body, "dns1"))) next.dns1 = (uint32_t)a;
+    if (a.fromString(formField(body, "dns2"))) next.dns2 = (uint32_t)a;
   }
-  const bool needsSetup = !settings.passwordSet;
+  beginTrial(next);
+  sendStr(q, "200 OK", "text/plain", "rebooting");
+  vTaskDelay(pdMS_TO_TICKS(400));
+  ESP.restart();
+  return ESP_OK;
+}
 
-  // ---- public ----
-  if (r.path == "/api" && r.method == "GET") {
-    sendJson(c);
-  } else if (r.path == "/" || r.path.startsWith("/?")) {
-    sendPage(c, WEB_PAGE);
-  } else if (r.path == "/login") {
-    sendPage(c, LOGIN_PAGE);
-
-  } else if (r.path == "/api/login" && r.method == "POST") {
-    String u = formField(r.body, "user");
-    String p = formField(r.body, "pass");
-    // With no password set (fresh unit, or after a BOOT-button reset) the first
-    // POST here defines it, rather than shipping a default everyone knows.
-    if (needsSetup) {
-      if (p.length() < 8) {
-        sendText(c, 400, "Bad Request", "text/plain", "Password must be at least 8 characters");
-      } else {
-        strlcpy(settings.user, u.length() ? u.c_str() : "admin", sizeof(settings.user));
-        setPassword(p.c_str());
-        saveSettings();
-        char tok[33];
-        newSession(tok);
-        String ck = String("Set-Cookie: sid=") + tok + "; Path=/; HttpOnly; SameSite=Strict\r\n";
-        sendText(c, 200, "OK", "text/plain", "ok", ck.c_str());
-      }
-    } else if (u == settings.user && checkPassword(p.c_str())) {
-      char tok[33];
-      newSession(tok);
-      String ck = String("Set-Cookie: sid=") + tok + "; Path=/; HttpOnly; SameSite=Strict\r\n";
-      sendText(c, 200, "OK", "text/plain", "ok", ck.c_str());
-    } else {
-      delay(600);   // blunt the rate of guessing
-      sendText(c, 401, "Unauthorized", "text/plain", "Wrong username or password");
-    }
-
-  // ---- everything below requires a session ----
-  } else if (!r.authed) {
-    if (r.method == "GET") sendRedirect(c, "/login");
-    else sendText(c, 401, "Unauthorized", "text/plain", "Not logged in");
-
-  } else if (r.path == "/config") {
-    sendPage(c, CONFIG_PAGE);
-  } else if (r.path == "/api/logout" && r.method == "POST") {
-    dropAllSessions();
-    sendText(c, 200, "OK", "text/plain", "ok",
-             "Set-Cookie: sid=; Path=/; Max-Age=0\r\n");
-  } else if (r.path == "/api/scan" && r.method == "GET") {
-    sendScan(c);
-  } else if (r.path == "/api/config" && r.method == "GET") {
-    char b[400];
-    snprintf(b, sizeof(b),
-             "{\"ssid\":\"%s\",\"dhcp\":%s,\"ip\":\"%s\",\"gw\":\"%s\",\"mask\":\"%s\","
-             "\"dns1\":\"%s\",\"dns2\":\"%s\",\"host\":\"%s\",\"user\":\"%s\"}",
-             settings.ssid, settings.dhcp ? "true" : "false",
-             IPAddress(settings.ip).toString().c_str(),
-             IPAddress(settings.gw).toString().c_str(),
-             IPAddress(settings.mask).toString().c_str(),
-             IPAddress(settings.dns1).toString().c_str(),
-             IPAddress(settings.dns2).toString().c_str(),
-             settings.host, settings.user);
-    sendText(c, 200, "OK", "application/json", b);
-
-  } else if (r.path == "/api/net" && r.method == "POST") {
-    Settings next = settings;
-    String s = formField(r.body, "ssid");
-    String p = formField(r.body, "pass");
-    String h = formField(r.body, "host");
-    if (s.length()) strlcpy(next.ssid, s.c_str(), sizeof(next.ssid));
-    if (p.length()) strlcpy(next.pass, p.c_str(), sizeof(next.pass));   // blank keeps current
-    if (h.length()) strlcpy(next.host, h.c_str(), sizeof(next.host));
-    next.dhcp = formField(r.body, "dhcp") == "1";
-    if (!next.dhcp) {
-      IPAddress a;
-      if (a.fromString(formField(r.body, "ip"))) next.ip = (uint32_t)a;
-      if (a.fromString(formField(r.body, "gw"))) next.gw = (uint32_t)a;
-      if (a.fromString(formField(r.body, "mask"))) next.mask = (uint32_t)a;
-      if (a.fromString(formField(r.body, "dns1"))) next.dns1 = (uint32_t)a;
-      if (a.fromString(formField(r.body, "dns2"))) next.dns2 = (uint32_t)a;
-    }
-    beginTrial(next);
-    sendText(c, 200, "OK", "text/plain", "rebooting");
-    delay(400);
-    ESP.restart();
-
-  } else if (r.path == "/api/pass" && r.method == "POST") {
-    String cur = formField(r.body, "current");
-    String nw = formField(r.body, "newpass");
-    if (!checkPassword(cur.c_str())) {
-      delay(600);
-      sendText(c, 403, "Forbidden", "text/plain", "Current password is wrong");
-    } else if (nw.length() < 8) {
-      sendText(c, 400, "Bad Request", "text/plain", "New password must be at least 8 characters");
-    } else {
-      setPassword(nw.c_str());
-      saveSettings();
-      dropAllSessions();        // force every other session to log in again
-      sendText(c, 200, "OK", "text/plain", "ok",
-               "Set-Cookie: sid=; Path=/; Max-Age=0\r\n");
-    }
-
-  } else if (r.path == "/api/reboot" && r.method == "POST") {
-    sendText(c, 200, "OK", "text/plain", "rebooting");
-    delay(400);
-    ESP.restart();
-  } else {
-    sendText(c, 404, "Not Found", "text/plain", "not found");
+static esp_err_t hApiPass(httpd_req_t *q) {
+  if (requireAuth(q) != ESP_OK) return ESP_OK;
+  String body;
+  if (!readBody(q, body)) return sendStr(q, "400 Bad Request", "text/plain", "bad body");
+  String cur = formField(body, "current");
+  String nw = formField(body, "newpass");
+  if (!checkPassword(cur.c_str())) {
+    vTaskDelay(pdMS_TO_TICKS(600));
+    return sendStr(q, "403 Forbidden", "text/plain", "Current password is wrong");
   }
+  if (nw.length() < 8)
+    return sendStr(q, "400 Bad Request", "text/plain",
+                   "New password must be at least 8 characters");
+  setPassword(nw.c_str());
+  saveSettings();
+  dropAllSessions();              // force every other session to log in again
+  httpd_resp_set_hdr(q, "Set-Cookie", "sid=; Path=/; Max-Age=0");
+  return sendStr(q, "200 OK", "text/plain", "ok");
+}
 
+static esp_err_t hApiReboot(httpd_req_t *q) {
+  if (requireAuth(q) != ESP_OK) return ESP_OK;
+  sendStr(q, "200 OK", "text/plain", "rebooting");
+  vTaskDelay(pdMS_TO_TICKS(400));
+  ESP.restart();
+  return ESP_OK;
+}
+
+// Everything arriving on port 80 is sent to the same path over TLS. Uses the
+// Host header so it works by name or by address.
+static void serveRedirect(WiFiClient &c) {
+  c.setTimeout(1200);
+  String line = c.readStringUntil('\n');
+  String path = "/";
+  int s1 = line.indexOf(' ');
+  int s2 = line.indexOf(' ', s1 + 1);
+  if (s1 >= 0 && s2 > s1) path = line.substring(s1 + 1, s2);
+
+  String host;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 1200) {
+    String h = c.readStringUntil('\n');
+    if (h.length() <= 1) break;
+    String lower = h;
+    lower.toLowerCase();
+    if (lower.startsWith("host:")) {
+      host = h.substring(5);
+      host.trim();
+      int colon = host.indexOf(':');
+      if (colon >= 0) host = host.substring(0, colon);   // drop any :80
+    }
+  }
+  if (host.length() == 0) host = currentIP().toString();
+
+  c.printf("HTTP/1.1 301 Moved Permanently\r\nLocation: https://%s%s\r\n"
+           "Content-Length: 0\r\nConnection: close\r\n\r\n",
+           host.c_str(), path.c_str());
   c.flush();
   c.stop();
 }
 
-static void webTask(void *) {
+static void redirectTask(void *) {
   for (;;) {
-    if (!otaInProgress && udpStarted) {
-      WiFiClient c = web.available();
-      if (c) handleWebClient(c);
+    if (redirectUp && !otaInProgress) {
+      WiFiClient c = redirectSrv.available();
+      if (c) serveRedirect(c);
     }
-    vTaskDelay(pdMS_TO_TICKS(15));
+    vTaskDelay(pdMS_TO_TICKS(25));
+  }
+}
+
+// ---- server lifecycle -----------------------------------------------------
+
+struct Route {
+  const char *uri;
+  httpd_method_t method;
+  esp_err_t (*fn)(httpd_req_t *);
+};
+
+static const Route ROUTES[] = {
+  {"/", HTTP_GET, hRoot},
+  {"/login", HTTP_GET, hLogin},
+  {"/config", HTTP_GET, hConfigPage},
+  {"/api", HTTP_GET, hApi},
+  {"/api/config", HTTP_GET, hApiConfig},
+  {"/api/scan", HTTP_GET, hApiScan},
+  {"/api/login", HTTP_POST, hApiLogin},
+  {"/api/logout", HTTP_POST, hApiLogout},
+  {"/api/net", HTTP_POST, hApiNet},
+  {"/api/pass", HTTP_POST, hApiPass},
+  {"/api/reboot", HTTP_POST, hApiReboot},
+};
+
+static void startWebServers() {
+  if (httpsSrv) return;
+
+  webErr[0] = 0;
+  httpd_ssl_config_t s = HTTPD_SSL_CONFIG_DEFAULT();
+  s.servercert = (const uint8_t *)SERVER_CERT_PEM;
+  s.servercert_len = strlen(SERVER_CERT_PEM) + 1;
+  s.prvtkey_pem = (const uint8_t *)SERVER_KEY_PEM;
+  s.prvtkey_len = strlen(SERVER_KEY_PEM) + 1;
+  s.httpd.max_uri_handlers = sizeof(ROUTES) / sizeof(ROUTES[0]) + 2;
+  s.httpd.max_open_sockets = 3;      // bounds the worst-case TLS heap
+  s.httpd.stack_size = 10240;
+  s.httpd.core_id = 0;               // never core 1: that is the NTP responder
+  s.httpd.task_priority = 1;         // below the GPS parser
+  s.httpd.lru_purge_enable = true;
+  s.httpd.recv_wait_timeout = 5;
+  s.httpd.send_wait_timeout = 5;
+
+  esp_err_t se = httpd_ssl_start(&httpsSrv, &s);
+  if (se != ESP_OK) {
+    httpsSrv = NULL;
+    snprintf(webErr + strlen(webErr), sizeof(webErr) - strlen(webErr),
+             " https=%s", esp_err_to_name(se));
+    DEBUG_PRINT("HTTPS failed: ");
+    DEBUG_PRINTLN(esp_err_to_name(se));
+    return;
+  }
+  for (unsigned i = 0; i < sizeof(ROUTES) / sizeof(ROUTES[0]); i++) {
+    httpd_uri_t u = {ROUTES[i].uri, ROUTES[i].method, ROUTES[i].fn, NULL};
+    httpd_register_uri_handler(httpsSrv, &u);
+  }
+  DEBUG_PRINTLN("HTTPS listening on 443");
+
+  redirectSrv.begin();
+  redirectSrv.setNoDelay(true);
+  redirectUp = true;
+  DEBUG_PRINTLN("HTTP 80 redirecting to HTTPS");
+}
+
+static void stopWebServers() {
+  redirectUp = false;
+  redirectSrv.end();
+  if (httpsSrv) {
+    httpd_ssl_stop(httpsSrv);
+    httpsSrv = NULL;
   }
 }
 
@@ -1156,9 +1291,12 @@ void setup() {
   // the NTP responder down with it.
   xTaskCreatePinnedToCore(gpsTask, "GPSTask", 4096, NULL, 2, &gpsTaskHandle, 0);
   xTaskCreatePinnedToCore(ntpTask, "NTPTask", 4096, NULL, 3, &ntpTaskHandle, 1);
-  // Web UI last, lowest priority, on core 0: it must always lose to GPS
-  // parsing and to the NTP responder.
-  xTaskCreatePinnedToCore(webTask, "WebTask", 6144, NULL, 1, &webTaskHandle, 0);
+
+  // Web UI last. esp_https_server runs its own task, configured in
+  // startWebServers() for core 0 at the lowest priority, so it must always
+  // lose to GPS parsing and can never reach the NTP responder on core 1.
+  startWebServers();
+  xTaskCreatePinnedToCore(redirectTask, "Redirect", 3072, NULL, 1, NULL, 0);
 }
 
 // Hold BOOT for 5 s to clear the admin password. Physical access only: any

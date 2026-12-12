@@ -54,8 +54,10 @@ honestly reports stratum 2 rather than claiming to be a primary reference.
   returns the module to its factory state and the firmware reconfigures it.
   Nothing is written to the module's EEPROM.
 - **OTA updates.** Flash once over USB; everything after that goes over WiFi.
-- **Status page** on HTTP 80 with a live clock and telemetry, plus `/api` for
-  JSON. Self-contained: no CDN, no web fonts, no outbound requests.
+- **Status page over HTTPS** with a live clock and telemetry, plus `/api` for
+  JSON, and port 80 redirecting to TLS. Self-contained: no CDN, no web fonts,
+  no outbound requests, so it works on a network with no route to the
+  internet.
 - **Plain-text status** over UDP 12345, for diagnosing a headless box with no
   serial console attached.
 - **Recovers on its own.** Rebinds its UDP socket when the address changes,
@@ -64,13 +66,46 @@ honestly reports stratum 2 rather than claiming to be a primary reference.
   an `ntp-rescue` access point with OTA live if it never joins the network —
   so a bad config never means fetching the board off the wall.
 
+## Web interface
+
+`https://<device>/` serves a live status page; `/config` holds the Wi-Fi
+selector, DHCP-or-fixed address settings and the admin password form, behind a
+login. Port 80 redirects to HTTPS. `/api` returns the same telemetry as JSON,
+and UDP port 12345 answers with a plain-text dump for diagnosing a headless
+box with no serial console.
+
+Settings live in NVS, not in the firmware. Network changes are applied as a
+trial: if the board cannot get onto the network with the new settings it
+restores the previous working set and reboots, so a typo cannot strand it.
+
+Admin passwords are stored as PBKDF2-HMAC-SHA256 (20000 iterations, 16-byte
+salt). **Lost the password?** Hold `BOOT` for 5 seconds while the board is
+running; that clears it and the sign-in page asks you to set a new one.
+Recovery needs physical access on purpose — a remote reset would just be a way
+around the login.
+
 ## Setup
 
 1. `cp credentials.h.example credentials.h` and fill in WiFi, OTA password and
    your static network settings. `credentials.h` is gitignored.
-2. Set `BOARD_INDEX` to match your hardware.
-3. Flash once over USB with the Arduino IDE or `arduino-cli`.
-4. Every update after that: `espota.py -i <ip> -p 3232 -a <ota-password> -f firmware.bin`
+2. `python make_cert.py <device-ip>` — generates `cert.h` (gitignored; it holds
+   a private key) and a `.crt` you can install as trusted to get a clean
+   padlock instead of a browser warning. The certificate also names
+   `<hostname>.local`, which is advertised over mDNS, so browsing by name
+   keeps a valid certificate even if the address changes later.
+3. Set `BOARD_INDEX` to match your hardware.
+4. Flash once over USB with the Arduino IDE or `arduino-cli`.
+5. Every update after that: `espota.py -i <ip> -p 3232 -a <ota-password> -f firmware.bin`
+
+### Use an EC key, not RSA
+
+`make_cert.py` generates EC P-256 by default, and the `keyUsage` extension
+must not include `keyEncipherment` — ECDSA cannot do key transport, and
+mbedTLS rejects such a certificate in a way that looks like missing EC
+support. Getting this wrong forces a fallback to RSA-2048, where a single
+handshake costs this chip **6 seconds**, NTP jitter rises from 5 ms to 155 ms,
+and three concurrent clients reboot the board. With EC the same handshake is
+1.05 s and NTP is untouched. `NOTES.md` has the measurements.
 
 Requires the ESP32 Arduino core and the TinyGPSPlus library.
 

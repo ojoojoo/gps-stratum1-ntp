@@ -358,3 +358,87 @@ confidence in the same clock.
 
 Flash after adding all of this: 80% of 1310720 bytes, so OTA still has room for
 the second app partition.
+
+---
+
+# HTTPS (2026-12-12)
+
+The web UI now runs on `esp_https_server` at port 443. Port 80 answers every
+request with a 301 to the same path over TLS.
+
+Before any of this was attempted the working firmware was archived and the
+restore path was **tested**, not assumed — see `_backups/`. That turned out to
+matter.
+
+## The certificate, and a mistake worth recording
+
+An EC P-256 key was chosen deliberately: an RSA-2048 private-key operation is
+seconds of CPU on an ESP32, and this box's day job is keeping time.
+
+The first EC certificate was rejected by the server, which looked exactly like
+"mbedTLS here has no EC support". It was not. The certificate had been given:
+
+```
+keyUsage = digitalSignature, keyEncipherment, keyCertSign
+```
+
+`keyEncipherment` is meaningless for an EC key — ECDSA cannot do key
+transport — and mbedTLS rejects such a certificate outright. The extension was
+wrong, not the algorithm.
+
+Falling back to RSA-2048 "worked", and the cost was measured:
+
+| | handshake | NTP jitter idle | under 3 clients | device |
+|---|---|---|---|---|
+| RSA-2048 | **6.03 s** | 155 ms | 209 ms, packets lost | **rebooted** |
+| EC P-256 | **1.05 s** | 5.5 ms | 7.0 ms, none lost | stable |
+
+The RSA build was reverted within minutes of that measurement. The EC build,
+with `keyUsage = digitalSignature, keyCertSign`, is what ships.
+
+## Stability, measured rather than assumed
+
+Four-minute soak with a browser session held open against the live server:
+
+```
+NTP samples      : 65, lost 0
+offset mean      : -0.0025 s
+offset p5..p95   : -0.0050 .. +0.0014 s
+spread           : 8.2 ms
+TLS polls served : 113  (session drops: 0)
+lowest heap seen : 66956 bytes
+reboots          : 0
+VERDICT: STABLE
+```
+
+For comparison, the same measurement on the pre-HTTPS milestone gave an idle
+spread of 5.5 ms. TLS costs roughly 2–3 ms of additional jitter and no lost
+packets.
+
+## Why port 80 is not a second httpd
+
+Two `httpd` instances will not both start on this chip: whichever came up
+second failed with `ESP_FAIL`, regardless of order. Port 80 therefore uses a
+plain `WiFiServer` and a small task that reads the request line, reads the
+`Host` header and writes a 301. It needs nothing else.
+
+## Keeping it off the clock's back
+
+- The TLS task is pinned to core 0 at the lowest priority. The NTP responder
+  is on core 1 at a higher one and shares nothing with it but counters.
+- `max_open_sockets = 3`, which bounds worst-case TLS heap.
+- The status page polls every 2 s rather than every 1 s, and relies on
+  keep-alive so an open page does not re-handshake continuously.
+- During an OTA push the TLS server is *stopped*, not suspended: the update
+  needs the heap more than a web page does.
+
+## Certificates and addresses
+
+The certificate names `ntp-gps-esp32`, `ntp-gps-esp32.local` and the device's
+IP. mDNS is advertised, so `https://ntp-gps-esp32.local/` keeps a valid
+certificate even if the address is later changed in the config portal. Change
+the address and keep using the IP, and the name will no longer match — browse
+by name, or regenerate with `python make_cert.py <new-ip>`.
+
+`cert.h` holds the private key and is gitignored, as is the generated `.crt`.
+Anyone cloning this repository generates their own.
