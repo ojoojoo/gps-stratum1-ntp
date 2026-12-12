@@ -17,16 +17,32 @@ import os, subprocess, sys, shutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOST = "ntp-gps-esp32"
 if len(sys.argv) < 2:
-    sys.exit("usage: python make_cert.py <device-ip> [more-ips ...]\n"
-             "The hostname is always included, so https://%s.local keeps a\n"
-             "valid certificate even if the address changes later." % HOST)
-IPS = sys.argv[1:]
+    sys.exit("usage: python make_cert.py <ip-or-hostname> [more ...]\n"
+             "Anything that parses as an address becomes an IP SAN, anything\n"
+             "else a DNS SAN. Pass every name you actually browse to: a\n"
+             "certificate that does not name the host you typed still fails,\n"
+             "trusted or not.\n"
+             "  e.g. python make_cert.py 10.0.0.5 ntp.example.lan")
+
+def is_ip(s):
+    parts = s.split(".")
+    return len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
+
+IPS = [a for a in sys.argv[1:] if is_ip(a)]
+NAMES = [a for a in sys.argv[1:] if not is_ip(a)]
 
 openssl = shutil.which("openssl") or r"C:\Program Files\Git\ucrt64\bin\openssl.exe"
 if not os.path.exists(openssl) and not shutil.which("openssl"):
     sys.exit("openssl not found")
 
-san = ",".join(["DNS:%s" % HOST, "DNS:%s.local" % HOST] + ["IP:" + i for i in IPS])
+dns = ["DNS:%s" % HOST, "DNS:%s.local" % HOST] + ["DNS:" + n for n in NAMES]
+seen = set()
+dns = [d for d in dns if not (d in seen or seen.add(d))]
+san = ",".join(dns + ["IP:" + i for i in IPS])
+# The CN is only a fallback for ancient clients; modern browsers read the SAN
+# exclusively. Put the name actually browsed to first so the subject reads
+# sensibly in the certificate viewer.
+CN = NAMES[0] if NAMES else HOST
 key = os.path.join(HERE, "_key.pem")
 crt = os.path.join(HERE, "_cert.pem")
 
@@ -44,7 +60,7 @@ usage = ("digitalSignature,keyCertSign" if isEc
 
 subprocess.run([openssl, "req", "-x509", "-nodes"] + keyargs +
                ["-keyout", key, "-out", crt, "-days", "3650", "-sha256",
-                "-subj", "/CN=%s/O=GPS NTP server" % HOST,
+                "-subj", "/CN=%s/O=GPS NTP server" % CN,
                 "-addext", "subjectAltName=" + san,
                 "-addext", "basicConstraints=critical,CA:true",
                 "-addext", "keyUsage=" + usage],
