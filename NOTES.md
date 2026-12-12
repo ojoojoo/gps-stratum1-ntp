@@ -426,7 +426,8 @@ plain `WiFiServer` and a small task that reads the request line, reads the
 
 - The TLS task is pinned to core 0 at the lowest priority. The NTP responder
   is on core 1 at a higher one and shares nothing with it but counters.
-- `max_open_sockets = 3`, which bounds worst-case TLS heap.
+- `max_open_sockets = 1`. See "One TLS session is the ceiling" below: this is
+  measured, not arbitrary.
 - The status page polls every 2 s rather than every 1 s, and relies on
   keep-alive so an open page does not re-handshake continuously.
 - During an OTA push the TLS server is *stopped*, not suspended: the update
@@ -442,3 +443,117 @@ by name, or regenerate with `python make_cert.py <new-ip>`.
 
 `cert.h` holds the private key and is gitignored, as is the generated `.crt`.
 Anyone cloning this repository generates their own.
+
+## The captive portal, and the partition change it needed
+
+The fallback AP used to come up as `ntp-rescue` with OTA live but nothing to
+steer a browser at it: you had to know to type 192.168.4.1. It is now
+`ntp-setup` and runs a wildcard DNS responder, so a phone or laptop that joins
+it gets its own address back for every name it looks up. That is what makes the
+"sign in to network" sheet open by itself.
+
+In setup-AP mode the whole UI is served by one plain `httpd` on port 80, with
+`/` mapped to the sign-in page and a `/*` wildcard that 302s anything else to
+`http://192.168.4.1/`. TLS is deliberately not used there: the certificate
+cannot name 192.168.4.1, so it would only produce a warning on a device that
+has not been configured yet, and the AP is WPA2 so the link is encrypted
+anyway. Only one `httpd` will start on this chip, so it is that one or the TLS
+one, never both -- `maintainWebMode()` tears down and rebuilds on a mode
+switch.
+
+Adding it pushed the image past the 1.3 MB app partition of the `default`
+scheme (it was already at 91%). The build now uses `min_spiffs`, which gives
+1.9 MB per app slot and keeps two of them, so OTA still works:
+
+    arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs
+
+Flash usage went from 91% to 61%. Changing the partition table rewrites the
+table itself, so this one update had to go over USB; everything after it is OTA
+again. NVS lives at 0x9000 in both schemes, so the stored WiFi and admin
+settings survived -- verified: the board came back on its static IP with the
+same SSID, hostname and password after the repartition flash.
+
+Testing the portal means reaching a code path that only runs when the board has
+never joined a network. Rather than deliberately breaking the stored
+credentials, there is a `FORCE_SETUP_AP` build flag; set it to 1 for a test
+flash, confirm, and set it back. With it the boot log reads:
+
+    Never joined the network -- starting setup AP 'ntp-setup'
+    Setup AP at 192.168.4.1 with captive portal
+    OTA ready as ntp-gps-esp32 on 192.168.4.1
+    Captive portal serving on port 80
+
+## One TLS session is the ceiling
+
+Worth knowing, because it looks like a bug the first time you hit it. An
+mbedTLS session costs about 44 KB here. Idle, the board has ~140 KB free but
+its largest contiguous block is ~78 KB; after one session that block is ~35 KB,
+which is less than the next session needs. So the limit is the largest free
+block, not the total.
+
+Measured with `tlsconc.py`, holding sessions open:
+
+| sockets | 1st | 2nd | behaviour |
+|---|---|---|---|
+| 3 | ok | fails | `mbedtls_ssl_setup returned -0x008D`, browser sees a reset |
+| 1 | ok | ok | oldest is purged first, new one completes |
+
+`-0x008D` is `PSA_ERROR_INSUFFICIENT_MEMORY` (-141), which is worth writing
+down because it reads like a TLS fault and is really just malloc failing.
+
+With three sockets `httpd` accepts the second connection and only then does
+`esp_tls` fail to allocate, so the connection is refused outright. With one
+socket plus `lru_purge_enable`, `httpd` closes the idle connection before
+accepting, and the new one succeeds. Same ceiling, but it serializes instead of
+refusing -- and nothing the browser does produces an error. The heap floor
+improved as a side effect: 114,676 bytes under soak against 66,956 bytes on the
+three-socket build.
+
+A single kept-alive session, which is what leaving the status page open
+actually does, is stable: 28 polls and 1 drop over 60 s. Two clients hammering
+in parallel will evict each other, by design; NTP does not care, measured
+below.
+
+Things that did *not* help, so as not to try them twice:
+
+- `esp_bt_controller_mem_release(ESP_BT_MODE_BTDM)` -- the core has already
+  released it. Free heap and largest free block were byte-for-byte unchanged.
+- Raising `max_open_sockets`. The number never was the constraint.
+
+Lowering the mbedTLS content-length would be the real fix, but it is baked into
+the precompiled Arduino libraries and cannot be set from a sketch.
+
+## Soak after the portal and repartition
+
+Four minutes with a browser session held open, `min_spiffs`, one socket:
+
+    NTP samples      : 65, lost 0
+    offset mean      : -0.0032 s
+    offset p5..p95   : -0.0062 .. -0.0001 s
+    spread           : 10.1 ms
+    lowest heap seen : 114676 bytes
+    reboots          : 0
+    VERDICT: STABLE
+
+Then, in order: HTTPS suite all pass, auth suite all nine pass, OTA push over
+the new partition table succeeded, and the board came back stratum 1 with
+`refid=GPS`, root dispersion 1 ms and offsets of a few ms.
+
+Note on `authtest.py`: it used to point at `http://`, and every POST was 301d
+to HTTPS and replayed as a GET, which the API endpoints correctly answered with
+405. The tests were wrong, not the firmware. It now uses `https://` with the
+device certificate as its trust anchor.
+
+`/api/scan` was checked directly while unauthenticated: it returns the sign-in
+page, not JSON, so the list of nearby SSIDs is not readable without logging in.
+
+## mDNS: the device is fine, this PC is not
+
+`https://ntp-gps-esp32.local/` stopped resolving from the workstation. The
+board is answering correctly -- a unicast mDNS A query to it returns
+the board's own address -- but the multicast path on this PC does not work,
+and it has
+a Hyper-V virtual switch (`vEthernet (VMs External)`) alongside the Ethernet
+adapter, which is the usual reason. Nothing to fix in the firmware.
+`ntp.joon.local` goes through real DNS and is the name on the certificate's CN,
+so it is unaffected.

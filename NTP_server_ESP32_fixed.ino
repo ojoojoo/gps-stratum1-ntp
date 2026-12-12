@@ -8,10 +8,12 @@
 #include <WiFiUdp.h>
 #include <ArduinoOTA.h>
 #include <ESPmDNS.h>
+#include <DNSServer.h>
 #include <TinyGPSPlus.h>
 #include <esp_http_server.h>
 #include <esp_https_server.h>
 #include <sys/time.h>
+#include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include "credentials.h"   // first-boot defaults only; runtime config is in NVS
@@ -124,12 +126,25 @@ static TinyGPSPlus gps;
 static HardwareSerial gpsSerial(1);
 static WiFiUDP udp;
 static WiFiUDP statusUdp;
-static httpd_handle_t httpsSrv = NULL;   // 443, the UI
+static httpd_handle_t httpsSrv = NULL;   // 443, the UI in station mode
+static httpd_handle_t httpSrv = NULL;    // 80, the whole UI in setup-AP mode
 // Port 80 only ever answers with a redirect, so it uses a plain listener
 // rather than a second httpd instance: two of those will not both start on
 // this chip -- whichever came up second failed with ESP_FAIL.
 static WiFiServer redirectSrv(80);
 static bool redirectUp = false;
+// Captive portal: in setup-AP mode every DNS query is answered with our own
+// address, so whatever the phone or laptop probes for lands here and the
+// "sign in to network" sheet opens by itself.
+static DNSServer dnsServer;
+static bool dnsUp = false;
+#define SETUP_AP_SSID "ntp-setup"
+
+// Set to 1 to boot straight into setup-AP mode. This is how the captive portal
+// gets tested without deliberately breaking the stored WiFi credentials, which
+// would otherwise be the only way to reach that code path. Keep it 0 in any
+// build flashed for service.
+#define FORCE_SETUP_AP 0
 static char webErr[80] = "";             // why a listener failed, if it did
 static volatile uint32_t ntpServed = 0;
 
@@ -237,21 +252,33 @@ static bool netUp() {
 // and push a corrected build to 192.168.4.1 instead of fetching the board.
 static void startRescueAP() {
   if (rescueActive) return;
-  DEBUG_PRINTLN("Never joined the network -- starting rescue AP 'ntp-rescue'");
+  DEBUG_PRINTLN("Never joined the network -- starting setup AP '" SETUP_AP_SSID "'");
   WiFi.disconnect(true);
   WiFi.mode(WIFI_AP);
-  WiFi.softAP("ntp-rescue", OTA_PASSWORD);
+  WiFi.softAP(SETUP_AP_SSID, OTA_PASSWORD);
   rescueActive = true;
   otaStarted = false;   // re-announce OTA on the AP address
   udpStarted = false;
   boundIP = IPAddress(0, 0, 0, 0);
-  DEBUG_PRINT("Rescue AP IP: ");
-  DEBUG_PRINTLN(WiFi.softAPIP());
+
+  // Answer every name with our own address. Phones and laptops probe a known
+  // URL after joining a network; pointing those at us is what makes the
+  // configuration page open on its own instead of having to be found.
+  dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
+  dnsUp = dnsServer.start(53, "*", WiFi.softAPIP());
+
+  DEBUG_PRINT("Setup AP at ");
+  DEBUG_PRINT(WiFi.softAPIP());
+  DEBUG_PRINTLN(dnsUp ? " with captive portal" : " (DNS failed)");
 }
 
 static void startWiFi() {
   usingWiFi = true;
   rescueActive = false;
+  if (dnsUp) {
+    dnsServer.stop();
+    dnsUp = false;
+  }
   WiFi.mode(WIFI_STA);
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
@@ -790,6 +817,7 @@ static void handleStatusRequest() {
                    "ip=%s up=%lus synced=%s pps=%s sats=%d gps=%luB/s baud=%lu epoch=%ld\n"
                    "fix_age=%lums loc_valid=%s year=%d\n"
                    "web=%s:%s %s\n"
+                   "heap=%lu min=%lu maxblk=%lu\n"
                    "gga =%s\n"
                    "gsv =%s\n"
                    "last=%s\n",
@@ -805,6 +833,12 @@ static void handleStatusRequest() {
                    gps.location.isValid() ? "yes" : "no",
                    gps.date.isValid() ? gps.date.year() : 0,
                    redirectUp ? "http80" : "-", httpsSrv ? "https443" : "-", webErr,
+                   // Largest free block matters as much as the total: a TLS
+                   // session needs two ~16 KB contiguous buffers, so a
+                   // fragmented heap fails even with plenty free.
+                   (unsigned long)ESP.getFreeHeap(),
+                   (unsigned long)ESP.getMinFreeHeap(),
+                   (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL),
                    lastGga, lastGsv, lastSentence);
   if (n < 0) return;
   if (n > (int)sizeof(buf) - 1) n = sizeof(buf) - 1;
@@ -1141,6 +1175,8 @@ static void serveRedirect(WiFiClient &c) {
   }
   if (host.length() == 0) host = currentIP().toString();
 
+  // Only ever runs in station mode. In the setup AP the single httpd instance
+  // serves the UI on port 80 itself, so this listener is not started.
   c.printf("HTTP/1.1 301 Moved Permanently\r\nLocation: https://%s%s\r\n"
            "Content-Length: 0\r\nConnection: close\r\n\r\n",
            host.c_str(), path.c_str());
@@ -1148,13 +1184,27 @@ static void serveRedirect(WiFiClient &c) {
   c.stop();
 }
 
+// Catch-all for the setup AP. Phones and laptops fetch a known URL after
+// joining a network and expect a specific reply; anything else -- such as this
+// redirect -- is what makes them pop the "sign in to network" sheet.
+static esp_err_t hPortal(httpd_req_t *q) {
+  char loc[64];
+  snprintf(loc, sizeof(loc), "http://%s/", WiFi.softAPIP().toString().c_str());
+  httpd_resp_set_status(q, "302 Found");
+  httpd_resp_set_hdr(q, "Location", loc);
+  return httpd_resp_send(q, NULL, 0);
+}
+
 static void redirectTask(void *) {
   for (;;) {
-    if (redirectUp && !otaInProgress) {
-      WiFiClient c = redirectSrv.available();
-      if (c) serveRedirect(c);
+    if (!otaInProgress) {
+      if (dnsUp) dnsServer.processNextRequest();
+      if (redirectUp) {
+        WiFiClient c = redirectSrv.available();
+        if (c) serveRedirect(c);
+      }
     }
-    vTaskDelay(pdMS_TO_TICKS(25));
+    vTaskDelay(pdMS_TO_TICKS(dnsUp ? 5 : 25));
   }
 }
 
@@ -1180,17 +1230,67 @@ static const Route ROUTES[] = {
   {"/api/reboot", HTTP_POST, hApiReboot},
 };
 
-static void startWebServers() {
-  if (httpsSrv) return;
+// Which mode the servers were last started in, so a switch between station
+// and setup-AP can be noticed and acted on.
+static bool webIsAp = false;
 
+static void startWebServers() {
+  if (httpsSrv || httpSrv) return;
   webErr[0] = 0;
+  webIsAp = rescueActive;
+
+  // Setup AP: one plain httpd on port 80 carrying the whole UI. The
+  // certificate cannot name 192.168.4.1, so TLS here would only produce a
+  // warning on a device that is not configured yet; the AP is WPA2, so the
+  // link is encrypted regardless. Only one httpd will start on this chip, so
+  // it is this one or the TLS one, never both.
+  if (webIsAp) {
+    httpd_config_t h = HTTPD_DEFAULT_CONFIG();
+    h.server_port = 80;
+    h.max_open_sockets = 4;
+    h.max_uri_handlers = sizeof(ROUTES) / sizeof(ROUTES[0]) + 4;
+    h.stack_size = 8192;
+    h.core_id = 0;
+    h.task_priority = 1;
+    h.lru_purge_enable = true;
+    h.uri_match_fn = httpd_uri_match_wildcard;
+
+    esp_err_t e = httpd_start(&httpSrv, &h);
+    if (e != ESP_OK) {
+      httpSrv = NULL;
+      snprintf(webErr, sizeof(webErr), "portal80=%s", esp_err_to_name(e));
+      return;
+    }
+    // "/" is the setup page here, not the clock. Exact routes are registered
+    // before the wildcard so they win the match.
+    httpd_uri_t root = {"/", HTTP_GET, hLogin, NULL};
+    httpd_register_uri_handler(httpSrv, &root);
+    for (unsigned i = 0; i < sizeof(ROUTES) / sizeof(ROUTES[0]); i++) {
+      if (strcmp(ROUTES[i].uri, "/") == 0) continue;
+      httpd_uri_t u = {ROUTES[i].uri, ROUTES[i].method, ROUTES[i].fn, NULL};
+      httpd_register_uri_handler(httpSrv, &u);
+    }
+    httpd_uri_t any = {"/*", HTTP_GET, hPortal, NULL};
+    httpd_register_uri_handler(httpSrv, &any);
+    DEBUG_PRINTLN("Captive portal serving on port 80");
+    return;
+  }
+
   httpd_ssl_config_t s = HTTPD_SSL_CONFIG_DEFAULT();
   s.servercert = (const uint8_t *)SERVER_CERT_PEM;
   s.servercert_len = strlen(SERVER_CERT_PEM) + 1;
   s.prvtkey_pem = (const uint8_t *)SERVER_KEY_PEM;
   s.prvtkey_len = strlen(SERVER_KEY_PEM) + 1;
   s.httpd.max_uri_handlers = sizeof(ROUTES) / sizeof(ROUTES[0]) + 2;
-  s.httpd.max_open_sockets = 3;      // bounds the worst-case TLS heap
+  // One socket, deliberately. An mbedTLS session costs about 44 KB here, and
+  // after the first one the largest free block is ~35 KB -- so a second
+  // session cannot be allocated no matter what this number says. Measured:
+  // with 3 sockets httpd accepts the second connection and then esp_tls fails
+  // the handshake (PSA_ERROR_INSUFFICIENT_MEMORY), which a browser shows as a
+  // reset. With 1 socket plus LRU purge, httpd closes the idle connection
+  // first and the new one completes: the same ceiling, but it serializes
+  // instead of refusing.
+  s.httpd.max_open_sockets = 1;
   s.httpd.stack_size = 10240;
   s.httpd.core_id = 0;               // never core 1: that is the NTP responder
   s.httpd.task_priority = 1;         // below the GPS parser
@@ -1222,9 +1322,24 @@ static void startWebServers() {
 static void stopWebServers() {
   redirectUp = false;
   redirectSrv.end();
+  if (httpSrv) {
+    httpd_stop(httpSrv);
+    httpSrv = NULL;
+  }
   if (httpsSrv) {
     httpd_ssl_stop(httpsSrv);
     httpsSrv = NULL;
+  }
+}
+
+// Station mode and setup-AP mode need different servers on different ports,
+// so a switch between them has to tear down and rebuild.
+static void maintainWebMode() {
+  if (rescueActive != webIsAp) {
+    DEBUG_PRINTLN(rescueActive ? "Switching web UI to captive portal"
+                               : "Switching web UI back to HTTPS");
+    stopWebServers();
+    startWebServers();
   }
 }
 
@@ -1251,12 +1366,21 @@ void setup() {
   DEBUG_PRINTLN();
   DEBUG_PRINTLN("GPS NTP server starting");
 
+  // The Bluetooth controller's DRAM is already released by the core here --
+  // measured: calling esp_bt_controller_mem_release() changes neither the free
+  // heap nor the largest free block. Left out deliberately; see NOTES.md for
+  // the measurement and for why one TLS session is the ceiling on this chip.
+
   pinMode(RECOVERY_PIN, INPUT_PULLUP);
   loadSettings();
   readTrialFlag();
   if (trialActive) DEBUG_PRINTLN("Network settings are on trial this boot");
 
+#if FORCE_SETUP_AP
+  startRescueAP();
+#else
   initNetwork();
+#endif
 
   // Decide the trial before doing anything else. If the new settings did not
   // get us onto a network, put the old ones back and reboot -- otherwise a
@@ -1347,6 +1471,8 @@ void loop() {
     lastSentenceMillis = millis();
     if (gpsBaud == GPSBaud) configureGps();   // back at default: reapply config
   }
+
+  maintainWebMode();
 
   if (netUp()) {
     netDownSince = 0;

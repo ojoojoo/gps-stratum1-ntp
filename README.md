@@ -63,8 +63,11 @@ honestly reports stratum 2 rather than claiming to be a primary reference.
 - **Recovers on its own.** Rebinds its UDP socket when the address changes,
   reconnects dropped WiFi, reboots if the network stays dead or a worker task
   stalls, walks the GPS baud rate if the NMEA stream goes quiet, and brings up
-  an `ntp-rescue` access point with OTA live if it never joins the network —
+  an `ntp-setup` access point with OTA live if it never joins the network —
   so a bad config never means fetching the board off the wall.
+- **Captive portal on that fallback AP.** Join `ntp-setup` and the
+  configuration page opens by itself, the way a hotel WiFi sign-in does; every
+  DNS lookup is answered with the board's own address. No need to know an IP.
 
 ## Web interface
 
@@ -77,6 +80,13 @@ box with no serial console.
 Settings live in NVS, not in the firmware. Network changes are applied as a
 trial: if the board cannot get onto the network with the new settings it
 restores the previous working set and reboots, so a typo cannot strand it.
+
+**One browser at a time.** A TLS session costs about 44 KB on this chip, which
+leaves room for exactly one. The server is configured for a single socket and
+closes the idle connection when a new one arrives, so a second tab or a second
+person still works — the connections take turns rather than failing. NTP is
+unaffected either way; it runs on the other core and was measured at zero lost
+samples with the web UI under load.
 
 Admin passwords are stored as PBKDF2-HMAC-SHA256 (20000 iterations, 16-byte
 salt). **Lost the password?** Hold `BOOT` for 5 seconds while the board is
@@ -94,8 +104,19 @@ around the login.
    `<hostname>.local`, which is advertised over mDNS, so browsing by name
    keeps a valid certificate even if the address changes later.
 3. Set `BOARD_INDEX` to match your hardware.
-4. Flash once over USB with the Arduino IDE or `arduino-cli`.
+4. Flash once over USB, selecting the **`Minimal SPIFFS`** partition scheme —
+   the image does not fit the default 1.3 MB app partition. With
+   `arduino-cli`:
+
+       arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs .
+       arduino-cli upload -p <port> --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs .
+
+   That scheme keeps two 1.9 MB app slots, so OTA still works; the image uses
+   61% of one.
 5. Every update after that: `espota.py -i <ip> -p 3232 -a <ota-password> -f firmware.bin`
+
+Settings live in NVS at a fixed offset, so changing the partition scheme on an
+already-configured board does not lose the Wi-Fi or admin password.
 
 ### Use an EC key, not RSA
 
