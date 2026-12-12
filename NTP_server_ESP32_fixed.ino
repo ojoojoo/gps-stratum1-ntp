@@ -11,8 +11,15 @@
 #include <sys/time.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include "credentials.h"   // defines: ssid, password, OTA_PASSWORD
+#include "credentials.h"   // first-boot defaults only; runtime config is in NVS
+#include "config.h"        // Settings, NVS load/save, password hashing, sessions
 #include "webpage.h"       // defines: WEB_PAGE (status page, served from flash)
+
+// Hold this for 5 s while running to clear the admin password. It is the BOOT
+// button present on most ESP32 dev boards, read after startup, so it does not
+// interfere with the strapping behaviour at reset.
+#define RECOVERY_PIN 0
+#define RECOVERY_HOLD_MS 5000
 
 // ---------------------------------------------------------------------------
 // BOARD SELECTION  --  set this ONCE to match your actual hardware.
@@ -234,17 +241,25 @@ static void startRescueAP() {
 
 static void startWiFi() {
   usingWiFi = true;
+  rescueActive = false;
   WiFi.mode(WIFI_STA);
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
   // Modem sleep is why LAN pings to this board were 65-210 ms instead of <5 ms,
   // and why UDP requests were being missed outright.
   WiFi.setSleep(false);
-  if (!WiFi.config(local_IP, gateway, subnet, primaryDNS, secondaryDNS)) {
+
+  if (settings.dhcp) {
+    // Passing zeroes clears a previous static configuration and re-enables the
+    // DHCP client; without this, switching back to DHCP silently does nothing.
+    WiFi.config((uint32_t)0, (uint32_t)0, (uint32_t)0);
+  } else if (!WiFi.config(IPAddress(settings.ip), IPAddress(settings.gw),
+                          IPAddress(settings.mask), IPAddress(settings.dns1),
+                          IPAddress(settings.dns2))) {
     DEBUG_PRINTLN("WiFi static IP config failed");
   }
-  WiFi.setHostname(OTA_HOSTNAME);
-  WiFi.begin(ssid, password);
+  WiFi.setHostname(settings.host);
+  WiFi.begin(settings.ssid, settings.pass);
 }
 
 static bool startEthernet() {
@@ -259,10 +274,13 @@ static bool startEthernet() {
     DEBUG_PRINTLN("ETH.begin() failed");
     return false;
   }
-  ETH.setHostname(OTA_HOSTNAME);
+  ETH.setHostname(settings.host);
   // The old sketch only applied the static IP on the WiFi path, so on Ethernet
   // the server's address was whatever DHCP handed out -- or nothing at all.
-  if (!ETH.config(local_IP, gateway, subnet, primaryDNS, secondaryDNS)) {
+  if (!settings.dhcp &&
+      !ETH.config(IPAddress(settings.ip), IPAddress(settings.gw),
+                  IPAddress(settings.mask), IPAddress(settings.dns1),
+                  IPAddress(settings.dns2))) {
     DEBUG_PRINTLN("ETH static IP config failed");
   }
   uint32_t t0 = millis();
@@ -330,7 +348,7 @@ static void maintainUdp() {
 static void initOTA() {
   if (otaStarted || !netUp()) return;
 
-  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setHostname(settings.host);
   ArduinoOTA.setPassword(OTA_PASSWORD);
 
   ArduinoOTA.onStart([]() {
@@ -807,7 +825,7 @@ static void sendJson(WiFiClient &c) {
       "\"loc\":%s,\"sats_used\":%d,\"sats_view\":%d,\"hdop\":%.2f,"
       "\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.1f,\"fix_age\":%lu,"
       "\"baud\":%lu,\"rate\":%lu,\"year\":%d,\"up\":%lu,\"served\":%lu,"
-      "\"disp\":%.4f,\"refid\":\"%s\",\"ip\":\"%s\"}",
+      "\"disp\":%.4f,\"refid\":\"%s\",\"ip\":\"%s\",\"setup\":%s,\"ap\":%s}",
       (long)tv.tv_sec, (long)(tv.tv_usec / 1000),
       isSynced() ? "true" : "false", currentStratum(),
       ppsLive() ? "true" : "false", loc ? "true" : "false",
@@ -821,7 +839,9 @@ static void sendJson(WiFiClient &c) {
       gps.date.isValid() ? gps.date.year() : 0,
       (unsigned long)(millis() / 1000), (unsigned long)ntpServed,
       rootDispersion(), isSynced() ? "GPS" : "INIT",
-      currentIP().toString().c_str());
+      currentIP().toString().c_str(),
+      settings.passwordSet ? "false" : "true",
+      rescueActive ? "true" : "false");
   if (n < 0) return;
   if (n > (int)sizeof(body) - 1) n = sizeof(body) - 1;
 
@@ -832,19 +852,233 @@ static void sendJson(WiFiClient &c) {
   c.write((const uint8_t *)body, n);
 }
 
-static void handleWebClient(WiFiClient &c) {
-  c.setTimeout(2);
+static bool readRequest(WiFiClient &c, Req &r) {
+  c.setTimeout(1500);
   String line = c.readStringUntil('\n');
-  uint32_t t0 = millis();
-  while (c.available() && millis() - t0 < 50) c.read();   // discard headers
+  int s1 = line.indexOf(' ');
+  int s2 = line.indexOf(' ', s1 + 1);
+  if (s1 < 0 || s2 < 0) return false;
+  r.method = line.substring(0, s1);
+  r.path = line.substring(s1 + 1, s2);
 
-  if (line.indexOf("/api") > 0) {
-    sendJson(c);
-  } else {
-    c.print(F("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
-              "Cache-Control: no-store\r\nConnection: close\r\n\r\n"));
-    c.print((const __FlashStringHelper *)WEB_PAGE);
+  uint32_t t0 = millis();
+  while (millis() - t0 < 1500) {
+    String h = c.readStringUntil('\n');
+    if (h.length() <= 1) break;            // blank line ends the headers
+    String lower = h;
+    lower.toLowerCase();
+    if (lower.startsWith("content-length:")) r.contentLength = h.substring(15).toInt();
+    else if (lower.startsWith("cookie:")) r.cookie = h.substring(7);
   }
+
+  if (r.contentLength > 0 && r.contentLength < 1024) {
+    uint32_t t1 = millis();
+    r.body.reserve(r.contentLength);
+    while ((int)r.body.length() < r.contentLength && millis() - t1 < 1500) {
+      while (c.available() && (int)r.body.length() < r.contentLength) r.body += (char)c.read();
+      if ((int)r.body.length() < r.contentLength) vTaskDelay(pdMS_TO_TICKS(5));
+    }
+  }
+
+  int p = r.cookie.indexOf("sid=");
+  if (p >= 0) {
+    String tok = r.cookie.substring(p + 4);
+    int e = tok.indexOf(';');
+    if (e >= 0) tok = tok.substring(0, e);
+    tok.trim();
+    r.authed = validSession(tok.c_str());
+  }
+  return true;
+}
+
+// Fields arrive application/x-www-form-urlencoded, which needs no JSON parser.
+static String formField(const String &body, const char *name) {
+  String key = String(name) + "=";
+  int p = 0;
+  while (p < (int)body.length()) {
+    int amp = body.indexOf('&', p);
+    if (amp < 0) amp = body.length();
+    if (body.substring(p, amp).startsWith(key)) {
+      String v = body.substring(p + key.length(), amp);
+      String out;
+      out.reserve(v.length());
+      for (int i = 0; i < (int)v.length(); i++) {
+        char ch = v[i];
+        if (ch == '+') {
+          out += ' ';
+        } else if (ch == '%' && i + 2 < (int)v.length()) {
+          out += (char)strtol(v.substring(i + 1, i + 3).c_str(), NULL, 16);
+          i += 2;
+        } else {
+          out += ch;
+        }
+      }
+      return out;
+    }
+    p = amp + 1;
+  }
+  return String();
+}
+
+static void sendText(WiFiClient &c, int code, const char *status, const char *type,
+                     const String &body, const char *extraHeader = NULL) {
+  c.printf("HTTP/1.1 %d %s\r\nContent-Type: %s\r\nCache-Control: no-store\r\n"
+           "Content-Length: %u\r\nConnection: close\r\n%s\r\n",
+           code, status, type, (unsigned)body.length(), extraHeader ? extraHeader : "");
+  c.print(body);
+}
+
+static void sendPage(WiFiClient &c, const char *page) {
+  c.print(F("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
+            "Cache-Control: no-store\r\nConnection: close\r\n\r\n"));
+  c.print((const __FlashStringHelper *)page);
+}
+
+static void sendRedirect(WiFiClient &c, const char *loc) {
+  c.printf("HTTP/1.1 302 Found\r\nLocation: %s\r\nContent-Length: 0\r\n"
+           "Connection: close\r\n\r\n", loc);
+}
+
+// Networks the board can see, newest scan reused for 20 s so that repeatedly
+// opening the page does not keep knocking the radio off its job.
+static void sendScan(WiFiClient &c) {
+  static uint32_t lastScan = 0;
+  static String cached;
+  if (cached.length() == 0 || millis() - lastScan > 20000) {
+    int n = WiFi.scanNetworks(false, true);
+    String j = "[";
+    for (int i = 0; i < n && i < 25; i++) {
+      if (i) j += ',';
+      String s = WiFi.SSID(i);
+      s.replace("\\", "\\\\");
+      s.replace("\"", "\\\"");
+      j += "{\"ssid\":\"" + s + "\",\"rssi\":" + WiFi.RSSI(i) +
+           ",\"open\":" + (WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "true" : "false") + "}";
+    }
+    j += "]";
+    WiFi.scanDelete();
+    cached = j;
+    lastScan = millis();
+  }
+  sendText(c, 200, "OK", "application/json", cached);
+}
+
+static void handleWebClient(WiFiClient &c) {
+  Req r;
+  if (!readRequest(c, r)) {
+    c.stop();
+    return;
+  }
+  const bool needsSetup = !settings.passwordSet;
+
+  // ---- public ----
+  if (r.path == "/api" && r.method == "GET") {
+    sendJson(c);
+  } else if (r.path == "/" || r.path.startsWith("/?")) {
+    sendPage(c, WEB_PAGE);
+  } else if (r.path == "/login") {
+    sendPage(c, LOGIN_PAGE);
+
+  } else if (r.path == "/api/login" && r.method == "POST") {
+    String u = formField(r.body, "user");
+    String p = formField(r.body, "pass");
+    // With no password set (fresh unit, or after a BOOT-button reset) the first
+    // POST here defines it, rather than shipping a default everyone knows.
+    if (needsSetup) {
+      if (p.length() < 8) {
+        sendText(c, 400, "Bad Request", "text/plain", "Password must be at least 8 characters");
+      } else {
+        strlcpy(settings.user, u.length() ? u.c_str() : "admin", sizeof(settings.user));
+        setPassword(p.c_str());
+        saveSettings();
+        char tok[33];
+        newSession(tok);
+        String ck = String("Set-Cookie: sid=") + tok + "; Path=/; HttpOnly; SameSite=Strict\r\n";
+        sendText(c, 200, "OK", "text/plain", "ok", ck.c_str());
+      }
+    } else if (u == settings.user && checkPassword(p.c_str())) {
+      char tok[33];
+      newSession(tok);
+      String ck = String("Set-Cookie: sid=") + tok + "; Path=/; HttpOnly; SameSite=Strict\r\n";
+      sendText(c, 200, "OK", "text/plain", "ok", ck.c_str());
+    } else {
+      delay(600);   // blunt the rate of guessing
+      sendText(c, 401, "Unauthorized", "text/plain", "Wrong username or password");
+    }
+
+  // ---- everything below requires a session ----
+  } else if (!r.authed) {
+    if (r.method == "GET") sendRedirect(c, "/login");
+    else sendText(c, 401, "Unauthorized", "text/plain", "Not logged in");
+
+  } else if (r.path == "/config") {
+    sendPage(c, CONFIG_PAGE);
+  } else if (r.path == "/api/logout" && r.method == "POST") {
+    dropAllSessions();
+    sendText(c, 200, "OK", "text/plain", "ok",
+             "Set-Cookie: sid=; Path=/; Max-Age=0\r\n");
+  } else if (r.path == "/api/scan" && r.method == "GET") {
+    sendScan(c);
+  } else if (r.path == "/api/config" && r.method == "GET") {
+    char b[400];
+    snprintf(b, sizeof(b),
+             "{\"ssid\":\"%s\",\"dhcp\":%s,\"ip\":\"%s\",\"gw\":\"%s\",\"mask\":\"%s\","
+             "\"dns1\":\"%s\",\"dns2\":\"%s\",\"host\":\"%s\",\"user\":\"%s\"}",
+             settings.ssid, settings.dhcp ? "true" : "false",
+             IPAddress(settings.ip).toString().c_str(),
+             IPAddress(settings.gw).toString().c_str(),
+             IPAddress(settings.mask).toString().c_str(),
+             IPAddress(settings.dns1).toString().c_str(),
+             IPAddress(settings.dns2).toString().c_str(),
+             settings.host, settings.user);
+    sendText(c, 200, "OK", "application/json", b);
+
+  } else if (r.path == "/api/net" && r.method == "POST") {
+    Settings next = settings;
+    String s = formField(r.body, "ssid");
+    String p = formField(r.body, "pass");
+    String h = formField(r.body, "host");
+    if (s.length()) strlcpy(next.ssid, s.c_str(), sizeof(next.ssid));
+    if (p.length()) strlcpy(next.pass, p.c_str(), sizeof(next.pass));   // blank keeps current
+    if (h.length()) strlcpy(next.host, h.c_str(), sizeof(next.host));
+    next.dhcp = formField(r.body, "dhcp") == "1";
+    if (!next.dhcp) {
+      IPAddress a;
+      if (a.fromString(formField(r.body, "ip"))) next.ip = (uint32_t)a;
+      if (a.fromString(formField(r.body, "gw"))) next.gw = (uint32_t)a;
+      if (a.fromString(formField(r.body, "mask"))) next.mask = (uint32_t)a;
+      if (a.fromString(formField(r.body, "dns1"))) next.dns1 = (uint32_t)a;
+      if (a.fromString(formField(r.body, "dns2"))) next.dns2 = (uint32_t)a;
+    }
+    beginTrial(next);
+    sendText(c, 200, "OK", "text/plain", "rebooting");
+    delay(400);
+    ESP.restart();
+
+  } else if (r.path == "/api/pass" && r.method == "POST") {
+    String cur = formField(r.body, "current");
+    String nw = formField(r.body, "newpass");
+    if (!checkPassword(cur.c_str())) {
+      delay(600);
+      sendText(c, 403, "Forbidden", "text/plain", "Current password is wrong");
+    } else if (nw.length() < 8) {
+      sendText(c, 400, "Bad Request", "text/plain", "New password must be at least 8 characters");
+    } else {
+      setPassword(nw.c_str());
+      saveSettings();
+      dropAllSessions();        // force every other session to log in again
+      sendText(c, 200, "OK", "text/plain", "ok",
+               "Set-Cookie: sid=; Path=/; Max-Age=0\r\n");
+    }
+
+  } else if (r.path == "/api/reboot" && r.method == "POST") {
+    sendText(c, 200, "OK", "text/plain", "rebooting");
+    delay(400);
+    ESP.restart();
+  } else {
+    sendText(c, 404, "Not Found", "text/plain", "not found");
+  }
+
   c.flush();
   c.stop();
 }
@@ -882,7 +1116,28 @@ void setup() {
   DEBUG_PRINTLN();
   DEBUG_PRINTLN("GPS NTP server starting");
 
+  pinMode(RECOVERY_PIN, INPUT_PULLUP);
+  loadSettings();
+  readTrialFlag();
+  if (trialActive) DEBUG_PRINTLN("Network settings are on trial this boot");
+
   initNetwork();
+
+  // Decide the trial before doing anything else. If the new settings did not
+  // get us onto a network, put the old ones back and reboot -- otherwise a
+  // single typo in the config form would strand the board for good.
+  if (trialActive) {
+    if (netUp()) {
+      commitTrial();
+      DEBUG_PRINTLN("New network settings confirmed");
+    } else {
+      DEBUG_PRINTLN("New network settings failed -- restoring previous and rebooting");
+      rollbackTrial();
+      delay(250);
+      ESP.restart();
+    }
+  }
+
   maintainUdp();
   initOTA();
 
@@ -906,8 +1161,27 @@ void setup() {
   xTaskCreatePinnedToCore(webTask, "WebTask", 6144, NULL, 1, &webTaskHandle, 0);
 }
 
+// Hold BOOT for 5 s to clear the admin password. Physical access only: any
+// remote reset would simply be a way around the login.
+static void checkRecoveryButton() {
+  static uint32_t downSince = 0;
+  if (digitalRead(RECOVERY_PIN) == LOW) {
+    if (downSince == 0) {
+      downSince = millis();
+    } else if (millis() - downSince > RECOVERY_HOLD_MS) {
+      clearAdminPassword();
+      dropAllSessions();
+      DEBUG_PRINTLN("BOOT held -- admin password cleared, set a new one in the web UI");
+      downSince = 0;
+    }
+  } else {
+    downSince = 0;
+  }
+}
+
 void loop() {
   if (otaStarted) ArduinoOTA.handle();
+  checkRecoveryButton();
 
   static uint32_t lastCheck = 0;
   static uint32_t lastGpsHb = 0, lastNtpHb = 0, lastHbTime = 0;
