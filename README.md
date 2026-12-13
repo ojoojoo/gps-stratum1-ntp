@@ -101,15 +101,43 @@ running; that clears it and the sign-in page asks you to set a new one.
 Recovery needs physical access on purpose — a remote reset would just be a way
 around the login.
 
+## Threat model
+
+The network is what has to hold. The box lives on a LAN and is never exposed
+to the internet or port-forwarded.
+
+Physical access is **out of scope by choice**. Secure boot and flash
+encryption are off, so anyone holding the board can read the flash — Wi-Fi
+password, TLS key and all — and that is an accepted trade for keeping USB
+recovery simple.
+
+Given that, the certificate deliberately does *not* put a signing key on the
+device: a leaf can only impersonate the board, whereas the CA it is signed by
+could have impersonated anything. The CA key stays on the PC that issues it.
+
+The limits worth knowing: OTA authenticates with an MD5 challenge-response and
+images are unsigned, so the OTA password is the only gate; the login throttles
+wrong guesses by 600 ms but never locks out; and the UDP status port answers
+anyone on the LAN with the station's position and uptime.
+
 ## Setup
 
 1. `cp credentials.h.example credentials.h` and fill in WiFi, OTA password and
    your static network settings. `credentials.h` is gitignored.
-2. `python make_cert.py <device-ip>` — generates `cert.h` (gitignored; it holds
-   a private key) and a `.crt` you can install as trusted to get a clean
-   padlock instead of a browser warning. The certificate also names
-   `<hostname>.local`, which is advertised over mDNS, so browsing by name
-   keeps a valid certificate even if the address changes later.
+2. `python make_cert.py <device-ip> [hostname ...]` — creates a small CA in
+   `../_ntp-ca/` the first time, then issues the device a leaf signed by it.
+   Install **`ntp-ca.crt`** as trusted; that is the only file you ever trust,
+   and you only do it once. `cert.h` (gitignored; it holds the leaf's private
+   key) goes into the build.
+
+   The CA's key stays on your PC and never reaches the device, so the key in
+   the board's flash can impersonate nothing but the board. The CA is also
+   name-constrained to the names you pass, so it cannot vouch for anything
+   else even if it leaks. Pass every name you actually browse to.
+
+   Because the trust anchor is independent of the device's names, changing the
+   hostname or IP later just means re-running this and pushing over OTA —
+   nothing has to be re-trusted again.
 3. Set `BOARD_INDEX` to match your hardware.
 4. Flash once over USB, selecting the **`Minimal SPIFFS`** partition scheme —
    the image does not fit the default 1.3 MB app partition. With

@@ -652,3 +652,80 @@ found in exactly that state, with zero bytes on the serial console, and a
 reset with the port held open brought it back.
 
 For service, power it from a plain USB wall adapter rather than a computer.
+
+## The certificate was a CA, and that was a mistake
+
+The original `make_cert.py` produced a single self-signed certificate with
+`basicConstraints CA:true` and `keyUsage keyCertSign`, and the instructions
+said to install it in the Windows **Trusted Root** store. That works, and the
+padlock is clean, but the consequence is out of all proportion to the job:
+
+- A trusted root may vouch for *any* name, not merely the ones in its SAN
+  list. The installed certificate had no name constraints and ran to 2036.
+- Its private key sat in the ESP32's flash, which is not encrypted.
+- So anyone who took the board over -- through the OTA port, or a flaw in the
+  TLS stack -- could mint a certificate for any website and the workstation
+  would accept it without a warning.
+
+Physical access is explicitly out of scope for this build: USB recovery is
+meant to stay easy, and secure boot and flash encryption are deliberately off.
+That decision does not rescue the CA certificate, because the key was also
+reachable over the network, which is the surface that does have to hold.
+
+### What replaced it
+
+Two tiers. A small CA is generated once and kept in `_ntp-ca/`, one level
+above the sketch folder so it is nowhere near the repository. Only its
+certificate is installed as trusted; its key never leaves the PC. The device
+gets a leaf signed by it:
+
+    CA   : CA=True, pathlen:0, keyCertSign + cRLSign
+           nameConstraints: .joon.local, .local, ntp-gps-esp32, <ip>/32
+           excluded: email, URI
+    LEAF : CA=False, digitalSignature, extKeyUsage serverAuth
+           SAN: ntp-gps-esp32, ntp-gps-esp32.local, ntp.joon.local, <ip>
+
+The leaf can sign nothing. Stealing it buys the ability to impersonate this
+board and nothing else. The CA is name-constrained as well, so even that key
+cannot vouch for anything outside the device's own names -- Windows and Chrome
+both enforce name constraints.
+
+Verified against the running device using the CA as the only trust anchor,
+with the Windows store out of the picture entirely:
+
+    PASS ntp.joon.local   verified against the CA | leaf CN=ntp.joon.local | 200 OK
+    PASS <device-ip>      verified against the CA | leaf CN=ntp.joon.local | 200 OK
+
+### The part that is also just easier
+
+The trust anchor is now independent of the device's names. Changing the
+hostname or the IP means reissuing the leaf and pushing it over OTA; nothing
+has to be re-trusted in Windows. With the old arrangement every address change
+meant a new root certificate and another trip through `certutil` on every
+machine that browses to it.
+
+`openssl req` in the Git-for-Windows build does not accept `-extfile`, hence
+the `-addext` arguments for the CA; `openssl x509 -req` does accept it, so the
+leaf uses an extension file.
+
+## What a LAN attacker can and cannot do
+
+Physical access is out of scope by choice. Over the network, as it stands:
+
+- The configuration pages, the Wi-Fi scan and every API need a session.
+  `/api/scan` was checked unauthenticated and returns the sign-in page, not
+  the list of nearby networks.
+- Admin passwords are PBKDF2-HMAC-SHA256, 20000 iterations, 16-byte salt, and
+  a wrong guess costs a deliberate 600 ms. There is no lockout; the delay plus
+  the KDF is what makes online guessing impractical.
+- The password reset needs the BOOT button held for 5 s. There is no network
+  path to it.
+- OTA is password-protected and a wrong password is refused without
+  disturbing the time service (measured: uptime climbed straight through a
+  refused push). The authentication is an MD5 challenge-response and the image
+  is not signed, so the OTA password is the whole gate -- it is a LAN-grade
+  lock, and the board should never be port-forwarded.
+- The UDP status port on 12345 answers anyone on the LAN with the device's
+  position, address, uptime and heap. No credentials in it, but it is the
+  station's coordinates, and it is unauthenticated by design so a headless box
+  can be diagnosed without a console.
