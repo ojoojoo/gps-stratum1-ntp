@@ -1282,14 +1282,20 @@ static void startWebServers() {
   s.prvtkey_pem = (const uint8_t *)SERVER_KEY_PEM;
   s.prvtkey_len = strlen(SERVER_KEY_PEM) + 1;
   s.httpd.max_uri_handlers = sizeof(ROUTES) / sizeof(ROUTES[0]) + 2;
-  // One socket, deliberately. An mbedTLS session costs about 44 KB here, and
-  // after the first one the largest free block is ~35 KB -- so a second
-  // session cannot be allocated no matter what this number says. Measured:
-  // with 3 sockets httpd accepts the second connection and then esp_tls fails
-  // the handshake (PSA_ERROR_INSUFFICIENT_MEMORY), which a browser shows as a
-  // reset. With 1 socket plus LRU purge, httpd closes the idle connection
-  // first and the new one completes: the same ceiling, but it serializes
-  // instead of refusing.
+  // MUST be 1, and this is the whole reason why.
+  //
+  // An mbedTLS session costs about 44 KB here; after the first one the largest
+  // free block is ~35 KB, so a second session can never be allocated. With
+  // more than one socket, httpd accepts the second TCP connection and only
+  // then does esp_tls fail to create the session. A browser retries at once,
+  // so the board sits in a tight accept-fail loop -- measured at roughly 25
+  // failures per second -- which starves core 0 and takes the entire device
+  // off the network: no web, no NTP, not even ICMP. Observed directly: the
+  // board came back the instant the browser tab was closed.
+  //
+  // With one socket httpd never attempts a second session, so the loop cannot
+  // start. The second browser simply waits; webpage.h times its polls out and
+  // explains that the board serves one browser at a time.
   s.httpd.max_open_sockets = 1;
   s.httpd.stack_size = 10240;
   s.httpd.core_id = 0;               // never core 1: that is the NTP responder

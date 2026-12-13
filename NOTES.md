@@ -557,3 +557,98 @@ a Hyper-V virtual switch (`vEthernet (VMs External)`) alongside the Ethernet
 adapter, which is the usual reason. Nothing to fix in the firmware.
 `ntp.joon.local` goes through real DNS and is the name on the certificate's CN,
 so it is unaffected.
+
+## The accept-fail loop: why max_open_sockets MUST be 1
+
+This one took the whole box off the network, so it is worth the detail.
+
+A single mbedTLS session costs about 44 KB. Idle, the largest contiguous free
+block is ~78 KB; once one session exists it is ~35 KB, which is less than a
+second session needs. That part was already known. What was not known is what
+happens when a *browser* meets that limit.
+
+With `max_open_sockets` greater than 1, `httpd` accepts the second TCP
+connection and only then asks esp_tls to create the session, which fails:
+
+    E esp-tls-mbedtls: mbedtls_ssl_setup returned -0x008D
+    E esp_https_server: esp_tls_create_server_session failed, 0x0001
+    E httpd: httpd_accept_conn: session creation failed
+
+A browser retries immediately, so this repeats about **25 times a second**,
+indefinitely. Core 0 is pinned servicing failed accepts and the device
+disappears entirely: no web, no NTP, no ICMP. Captured from the serial console
+with timestamps 40 ms apart. The board came back the moment the browser tab
+was closed, which is what identified the cause.
+
+A second browser is not needed to trigger it -- one tab left open on the
+status page is enough, because the page reconnects on every failed poll. That
+is almost certainly what took the server off the network overnight.
+
+With one socket, `httpd` never attempts a second session, so the loop cannot
+begin. Two clients then simply take turns: each new connection purges the
+previous one, each client gets roughly every other poll, and the device is
+untroubled. Measured over 150 s with two simulated tabs polling every 2 s:
+
+    tab 1 polls : 31 ok, 33 failed
+    tab 2 polls : 33 ok, 30 failed
+    NTP samples : 149, lost 0
+    offset mean : -0.0035 s
+    spread      : 19.9 ms
+    after       : up 212 s (no reboot), heap 180580, maxblk 110580
+    VERDICT: NTP UNAFFECTED
+
+Half the web polls fail by design; not one NTP sample did. A single client --
+the normal case -- sees none of this: all HTTPS and auth checks pass and a
+real Chrome tab polls indefinitely without a miss.
+
+Because a blocked second client is left waiting rather than refused, the page
+now puts a 4 s `AbortController` deadline on each poll and, if it has never
+once succeeded, shows a plain message saying the board serves one browser at
+a time. Without the deadline the second tab sat on dashes forever with no
+explanation, which is how this was first noticed.
+
+### Do not "fix" this by raising the socket count
+
+It looks like the obvious lever and it is the opposite of one. The sequence
+tried here, in order:
+
+1. `max_open_sockets = 3` (original). One tab fine; a second tab triggers the
+   accept-fail loop and the device drops off the network.
+2. `= 1`. Stable, but a blocked tab hangs with no explanation.
+3. Back to `= 3` on the strength of the hang. Wrong: that reintroduced the
+   outage, which is far worse than a hang.
+4. `= 1` plus the poll deadline and the on-page message. This is the shipped
+   configuration.
+
+Lowering the mbedTLS content length would raise the real ceiling, but it is
+compiled into the precompiled Arduino libraries and cannot be set from a
+sketch.
+
+## OTA is password-protected, and a refusal is harmless
+
+`ArduinoOTA.setPassword()` is set from `credentials.h`. Verified by pushing
+with a deliberately wrong password:
+
+    espota: exit 1 | [ERROR]: Please check your password and try again
+
+The board refused it and was probed every 6 s for a minute afterwards: uptime
+climbed continuously, still synced and PPS-locked. A failed OTA attempt is not
+a way to disturb the time service.
+
+Worth being clear about the limits: ArduinoOTA uses an MD5 challenge-response,
+so the password is not sent in clear but is not strong against someone who can
+capture the exchange; the image is not signed; and secure boot and flash
+encryption are not enabled, so physical access means full read of the flash.
+Appropriate for a home LAN, not for exposure to the internet.
+
+## Powering it from a PC's USB port
+
+The board was moved to the workstation's USB port for the partition flash, and
+that turned out to be its own source of outages. While the PC sleeps the board
+has no reliable power, and opening or closing the COM port drives the USB
+control lines that are wired to EN, which can park the chip in reset: silent,
+not running, nothing on the network. Twice during this session the device was
+found in exactly that state, with zero bytes on the serial console, and a
+reset with the port held open brought it back.
+
+For service, power it from a plain USB wall adapter rather than a computer.

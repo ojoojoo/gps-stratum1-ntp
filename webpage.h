@@ -40,6 +40,11 @@ font-weight:600;margin-bottom:11px}
 .foot{margin-top:18px;color:var(--dim);font-size:12px;text-align:center}
 .foot a{color:var(--accent)}
 .stale{opacity:.45}
+/* Shown only when polling has never once succeeded, which on this board almost
+   always means another browser already holds the single TLS session. */
+.notice{display:none;margin:14px 0 0;padding:12px 14px;border-radius:10px;
+ background:#3a2a12;color:#f0c674;font-size:13px;line-height:1.5;text-align:center}
+.notice.on{display:block}
 </style></head><body><div class="wrap">
 <div class="bar">
 <div class="chip" id="cSync"><i class="dot"></i><span id="tSync">waiting</span></div>
@@ -47,6 +52,11 @@ font-weight:600;margin-bottom:11px}
 <div class="chip" id="cPps"><i class="dot beat"></i><span id="tPps">1pps -</span></div>
 <div class="chip" id="cFix"><i class="dot"></i><span id="tFix">fix -</span></div>
 </div>
+
+<div class="notice" id="busy">This board serves <b>one browser at a time</b> &mdash;
+it has only enough memory for a single secure connection. Another tab or
+device is connected right now. Close it and reload this page.<br>
+Timekeeping is unaffected: NTP clients are still being served normally.</div>
 
 <div class="clock">
 <div class="t"><span id="hms">--:--:--</span><span class="ms" id="msf">.---</span></div>
@@ -85,7 +95,10 @@ font-weight:600;margin-bottom:11px}
 <span id="conn">connecting</span> &middot; <a href="/config">configure</a></div>
 </div>
 <script>
-var base=0,baseAt=0,live=false,miss=0;
+var base=0,baseAt=0,live=false,miss=0,ever=0;
+// Three consecutive failed polls (6 s) before saying anything, so a single
+// dropped request on a busy network does not flash a warning.
+var POLL_FAIL_LIMIT=2;
 function p(n,w){return String(n).padStart(w,"0")}
 function chip(id,txt,state){
  var e=document.getElementById("c"+id);
@@ -111,8 +124,15 @@ function tick(){
  requestAnimationFrame(tick);
 }
 function poll(){
- fetch("/api",{cache:"no-store"}).then(function(r){return r.json()}).then(function(j){
-  miss=0;document.body.classList.remove("stale");
+ // A blocked poll must fail rather than hang. The board serves one browser at
+ // a time, and a second one is left waiting with no reply at all, so without a
+ // deadline this page would sit on dashes forever with nothing to show for it.
+ var ac=("AbortController" in window)?new AbortController():null;
+ var killer=ac?setTimeout(function(){ac.abort()},4000):0;
+ fetch("/api",{cache:"no-store",signal:ac?ac.signal:undefined}).then(function(r){
+  clearTimeout(killer);return r.json()}).then(function(j){
+  miss=0;ever=1;document.body.classList.remove("stale");
+  document.getElementById("busy").classList.remove("on");
   set("conn","live");
   base=j.epoch*1000+j.ms;baseAt=performance.now();live=j.synced;
   if(!j.synced){set("hms","--:--:--");set("msf",".---")}
@@ -132,7 +152,15 @@ function poll(){
   set("al",j.loc?j.alt.toFixed(1)+" m":"-");
   set("up",dur(j.up));set("addr",j.ip);
  }).catch(function(){
-  if(++miss>2){document.body.classList.add("stale");set("conn","unreachable")}
+  clearTimeout(killer);
+  // Never once succeeded: the board is up (it served this very page) but will
+  // not give us a second TLS session, so say so plainly instead of leaving a
+  // screen full of dashes with no explanation.
+  if(++miss>POLL_FAIL_LIMIT){
+   document.body.classList.add("stale");
+   if(ever){set("conn","unreachable")}
+   else{set("conn","busy");document.getElementById("busy").classList.add("on")}
+  }
  });
 }
 // The clock is interpolated locally, so this only needs to resync telemetry.

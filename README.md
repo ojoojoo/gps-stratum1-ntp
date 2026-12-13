@@ -82,11 +82,18 @@ trial: if the board cannot get onto the network with the new settings it
 restores the previous working set and reboots, so a typo cannot strand it.
 
 **One browser at a time.** A TLS session costs about 44 KB on this chip, which
-leaves room for exactly one. The server is configured for a single socket and
-closes the idle connection when a new one arrives, so a second tab or a second
-person still works — the connections take turns rather than failing. NTP is
-unaffected either way; it runs on the other core and was measured at zero lost
-samples with the web UI under load.
+leaves room for exactly one, so `max_open_sockets` is 1 and must stay there.
+Raising it does not buy a second session — it makes the board accept a
+connection it cannot serve, retry about 25 times a second, and drop off the
+network entirely, NTP included. With one socket two clients simply take turns:
+each gets roughly every other poll. Measured with two tabs polling for 150 s,
+**149 NTP samples and none lost**. A second tab that gets nothing says so on
+the page rather than sitting on dashes. `NOTES.md` has the full account.
+
+**Power it from a USB wall adapter, not a computer.** On a PC's port the board
+loses power when the machine sleeps, and opening or closing the COM port
+drives the USB control lines wired to `EN`, which can leave the chip parked in
+reset — silent and off the network until it is reset again.
 
 Admin passwords are stored as PBKDF2-HMAC-SHA256 (20000 iterations, 16-byte
 salt). **Lost the password?** Hold `BOOT` for 5 seconds while the board is
